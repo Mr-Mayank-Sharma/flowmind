@@ -2,6 +2,7 @@ export type McpTransportType = "stdio" | "streamable-http" | "sse"
 
 export interface McpServerConfig {
   id: string
+  ownerId: string
   name: string
   transport: McpTransportType
   command?: string

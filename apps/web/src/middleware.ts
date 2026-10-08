@@ -1,15 +1,15 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-const publicRoutes = ["/login", "/forgot-password", "/reset-password", "/install", "/docs"];
+const publicRoutes = ["/login", "/forgot-password", "/reset-password", "/auth/callback", "/auth/saml/callback", "/install", "/docs"];
 
 export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  if (pathname === "/" || pathname === "/install.sh" || pathname.startsWith("/install.sh")) return NextResponse.next();
+  if (pathname === "/" || pathname === "/install.sh") return NextResponse.next();
 
   const isPublic =
-    publicRoutes.some((route) => pathname === route || pathname.startsWith(route)) ||
+    publicRoutes.some((route) => pathname === route || pathname.startsWith(`${route}/`)) ||
     pathname.startsWith("/_next") ||
     pathname.startsWith("/static/") ||
     pathname === "/favicon.ico" ||

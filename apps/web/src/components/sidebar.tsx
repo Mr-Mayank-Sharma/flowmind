@@ -39,6 +39,7 @@ import { useAuth } from "@/hooks/use-auth"
 import { ThemeToggle } from "@/components/ui/theme-toggle"
 import { NotificationCenter } from "@/components/notification-center"
 import { api } from "@/lib/api"
+import { useToast } from "@/hooks/use-toast"
 
 const navItems = [
   { href: "/home", label: "Control Center", icon: LayoutDashboard },
@@ -73,6 +74,8 @@ export function Sidebar() {
   const { isOpen, isMobile, isMobileOpen, toggle, setMobileOpen } = useSidebarStore()
   const { user, logout } = useAuth()
   const [orgName, setOrgName] = useState<string | null>(null)
+  const [signingOut, setSigningOut] = useState(false)
+  const toast = useToast()
 
   useEffect(() => {
     let cancelled = false
@@ -82,9 +85,16 @@ export function Sidebar() {
     return () => { cancelled = true }
   }, [])
 
-  const handleSignOut = () => {
-    logout()
-    router.push("/login")
+  const handleSignOut = async () => {
+    if (signingOut) return
+    setSigningOut(true)
+    try {
+      await logout()
+    } catch (error) {
+      toast.error("Sign out failed", error instanceof Error ? error.message : "Try again when the server is available.")
+    } finally {
+      setSigningOut(false)
+    }
   }
 
   const openShortcuts = () => {
@@ -217,7 +227,8 @@ export function Sidebar() {
         )}
 
         <button
-          onClick={() => { handleSignOut(); handleCloseMobile() }}
+          disabled={signingOut}
+          onClick={() => { void handleSignOut(); handleCloseMobile() }}
           className={cn(
             "flex items-center gap-3 rounded-md transition-colors w-full text-destructive hover:bg-destructive/10",
             showExpanded ? "px-3 py-2 text-sm" : "justify-center p-2"

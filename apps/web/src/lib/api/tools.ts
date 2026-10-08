@@ -12,13 +12,13 @@ export const toolsApi = {
 export const toolsV2Api = {
   listTools: () => tRPCQuery<any[]>("toolsV2.listTools"),
   getTool: (id: string) => tRPCQuery<any>("toolsV2.getTool", { id }),
-  executeTool: (input: { toolId: string; args: Record<string, unknown>; sessionId?: string; autoApprove?: boolean }) =>
+  executeTool: (input: { toolId: string; args: Record<string, unknown>; sessionId?: string; autoApprove?: boolean; approvalToken?: string }) =>
     tRPCMutation<any>("toolsV2.executeTool", input),
-  approveToolExecution: (toolId: string, args: Record<string, unknown>) =>
-    tRPCMutation<any>("toolsV2.approveToolExecution", { toolId, args }),
+  approveToolExecution: (toolId: string, args: Record<string, unknown>, sessionId?: string) =>
+    tRPCMutation<any>("toolsV2.approveToolExecution", { toolId, args, sessionId }),
   getPermissionRules: () => tRPCQuery<any>("toolsV2.getPermissionRules"),
-  updatePermissionRules: (rules: any[]) =>
-    tRPCMutation<any>("toolsV2.updatePermissionRules", { rules }),
+  updatePermissionRules: (rules: any[], version: number) =>
+    tRPCMutation<any>("toolsV2.updatePermissionRules", { rules, version }),
   evaluatePermission: (permission: string, pattern: string) =>
     tRPCQuery<any>("toolsV2.evaluatePermission", { permission, pattern }),
   lspOpenFile: (filePath: string) =>

@@ -1,147 +1,124 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { router, protectedProcedure, publicProcedure } from "../middleware/trpc";
+import { router, protectedProcedure, publicProcedure, authenticatedProcedure } from "../middleware/trpc";
 import { resolveEffectiveTier } from "../lib/effective-tier";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
+import { beginAuthSession, completeMfaSession, rotateAuthSession, revokeAuthSession, revokeRefreshToken, InvalidAuthTokenError, EmailAlreadyRegisteredError, MfaError, AuthService, OAuthError, oauthClient, authorizeOAuthLink, completeOAuthLink, authorizeProviderConfirmation, completeProviderConfirmation, confirmProviderMfaEnrollment, SamlError, parseSamlConfig, linkSamlProof, WebAuthnError, webauthnAuthenticationResponseSchema, webauthnRegistrationResponseSchema } from "@flowmind/auth";
+import { emailSchema } from "@flowmind/shared";
 import crypto from "crypto";
-import { JWT_SECRET } from "../lib/jwt-secret";
 import { sendMail, smtpConfigured } from "../lib/mailer";
 import { getStateStore } from "../lib/redis";
+import { authResponse, isBrowserAuth, readRefreshCookie, setRefreshCookie } from "../lib/browser-auth";
+import { startOAuthAttempt, consumeOAuthAttempt } from "../lib/oauth-attempt";
+import { startSamlAttempt, consumeSamlAttempt, samlAcsUrl, samlApiOrigin } from "../lib/saml-attempt";
+import { removeWebAuthnCredential } from "@flowmind/auth";
+import { newWebAuthnBinding, readWebAuthnBinding, requireWebAuthnBrowser, setWebAuthnCookie } from "../lib/webauthn-attempt";
 
-const APP_URL = process.env.APP_URL || "http://localhost:4000";
-
-const SSO_CLIENTS: Record<string, { authorizeUrl: string; tokenUrl: string; clientId: string; clientSecret: string; scopes: string[]; userUrl: string }> = {
-  google: {
-    authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
-    tokenUrl: "https://oauth2.googleapis.com/token",
-    clientId: process.env.GOOGLE_CLIENT_ID || "",
-    clientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
-    scopes: ["openid", "email", "profile"],
-    userUrl: "https://www.googleapis.com/oauth2/v2/userinfo",
-  },
-  github: {
-    authorizeUrl: "https://github.com/login/oauth/authorize",
-    tokenUrl: "https://github.com/login/oauth/access_token",
-    clientId: process.env.GITHUB_CLIENT_ID || "",
-    clientSecret: process.env.GITHUB_CLIENT_SECRET || "",
-    scopes: ["user:email"],
-    userUrl: "https://api.github.com/user",
-  },
-};
+const authTransportProcedure = publicProcedure.use(({ ctx, next }) => {
+  isBrowserAuth(ctx.req);
+  ctx.res.header("Cache-Control", "no-store");
+  return next();
+});
 
 const stateStore = getStateStore();
 
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
-const SSO_STATE_TTL_MS = 600_000;
 
-interface LoginAttemptEntry {
-  count: number;
-  resetAt: number;
+async function clearLoginAttempts(key: string): Promise<void> {
+  await stateStore.del(`auth:login-count:${key}`);
 }
 
-async function readLoginAttempts(key: string): Promise<LoginAttemptEntry | null> {
-  const raw = await stateStore.get(`auth:attempts:${key}`);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as LoginAttemptEntry;
-    if (typeof parsed.count !== "number" || typeof parsed.resetAt !== "number") return null;
-    return parsed;
-  } catch {
-    return null;
+async function mfaAction<T>(operation: () => Promise<T>): Promise<T> {
+  try { return await operation(); } catch (error) {
+    if (!(error instanceof MfaError)) throw error;
+    throw new TRPCError({ code: error.reason === "CONFLICT" ? "CONFLICT" : error.reason === "REAUTHENTICATION" ? "FORBIDDEN" : "BAD_REQUEST", message: error.message });
   }
 }
 
-async function recordFailedLogin(key: string): Promise<void> {
-  const now = Date.now();
-  const current = await readLoginAttempts(key);
-  const entry: LoginAttemptEntry =
-    current && current.resetAt > now
-      ? { count: current.count + 1, resetAt: current.resetAt }
-      : { count: 1, resetAt: now + LOGIN_WINDOW_MS };
-  await stateStore.set(`auth:attempts:${key}`, JSON.stringify(entry), Math.max(1, entry.resetAt - now));
+const passwordInput = z.string().min(1).max(72).refine((value) => Buffer.byteLength(value, "utf8") <= 72, "Password must be at most 72 UTF-8 bytes");
+const mfaSecurityInput = z.object({ currentPassword: passwordInput, token: z.string().trim().min(1).max(64) });
+
+async function oauthAction<T>(operation: () => Promise<T>, identityCode: "UNAUTHORIZED" | "FORBIDDEN" = "UNAUTHORIZED"): Promise<T> {
+  try { return await operation(); } catch (error) {
+    if (!(error instanceof OAuthError)) throw error;
+    throw new TRPCError({ code: error.reason === "LINK_REQUIRED" ? "CONFLICT" : error.reason === "CONFIGURATION" ? "PRECONDITION_FAILED" : identityCode, message: error.message });
+  }
 }
 
-async function clearLoginAttempts(key: string): Promise<void> {
-  await stateStore.del(`auth:attempts:${key}`);
+async function samlAction<T>(operation: () => Promise<T>): Promise<T> {
+  try { return await operation(); } catch (error) {
+    if (!(error instanceof SamlError)) throw error;
+    throw new TRPCError({ code: error.reason === "LINK_REQUIRED" ? "CONFLICT" : error.reason === "CONFIGURATION" ? "PRECONDITION_FAILED" : "FORBIDDEN", message: error.message });
+  }
 }
 
-async function generateState(provider: string): Promise<string> {
-  const state = crypto.randomBytes(32).toString("hex");
-  await stateStore.set(`auth:sso:${state}`, JSON.stringify({ provider, expiresAt: Date.now() + SSO_STATE_TTL_MS }), SSO_STATE_TTL_MS);
-  return state;
+async function webauthnAction<T>(operation: () => Promise<T>): Promise<T> {
+  try { return await operation(); } catch (error) {
+    if (!(error instanceof WebAuthnError)) throw error;
+    const code = error.reason === "UNAUTHORIZED" ? "UNAUTHORIZED" : error.reason === "CONFLICT" ? "CONFLICT" : "BAD_REQUEST";
+    throw new TRPCError({ code, message: error.message });
+  }
 }
 
-async function verifyState(state: string, provider: string): Promise<boolean> {
-  const key = `auth:sso:${state}`;
-  const raw = await stateStore.get(key);
-  await stateStore.del(key);
-  if (!raw) return false;
-  try {
-    const entry = JSON.parse(raw) as { provider: string; expiresAt: number };
-    return entry.provider === provider && entry.expiresAt >= Date.now();
-  } catch {
-    return false;
+const samlOrgInput = z.object({ orgId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) });
+const passkeySecurityInput = z.object({ currentPassword: passwordInput, token: z.string().trim().min(1).max(64).optional() }).strict();
+
+async function limitPasskeyAttempts(ip: string, operation: "options" | "verify") {
+  if (await stateStore.incr(`auth:passkey:${operation}:${ip}`, LOGIN_WINDOW_MS) > 30) {
+    throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Too many passkey attempts. Try again later." });
   }
 }
 
 export const authRouter = router({
-  register: publicProcedure
-    .input(z.object({ email: z.string().email(), password: z.string().min(8), name: z.string().optional() }))
+  register: authTransportProcedure
+    .input(z.object({ email: emailSchema, password: passwordInput.refine((value) => value.length >= 8, "Password must have at least 8 characters"), name: z.string().max(100).optional() }))
     .mutation(async ({ input, ctx }) => {
-      const existing = await ctx.prisma.user.findUnique({ where: { email: input.email } });
-      if (existing) throw new TRPCError({ code: "CONFLICT", message: "Email already registered" });
-
-      const passwordHash = await bcrypt.hash(input.password, 12);
-      const user = await ctx.prisma.user.create({
-        data: { email: input.email, passwordHash, name: input.name },
+      const result = await AuthService.register(input).catch((error: unknown) => {
+        if (error instanceof EmailAlreadyRegisteredError) throw new TRPCError({ code: "CONFLICT", message: error.message });
+        throw error;
       });
-
-      const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "15m" });
-      const refreshToken = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "7d" });
-
-      return { user: { id: user.id, email: user.email, name: user.name }, token, refreshToken };
+      if ("mfaRequired" in result) return result;
+      const { user, tokens } = result;
+      return authResponse(ctx, { id: user.id, email: user.email, name: user.name, role: user.role, tier: user.tier }, tokens);
     }),
 
-  login: publicProcedure
-    .input(z.object({ email: z.string().email(), password: z.string() }))
+  login: authTransportProcedure
+    .input(z.object({ email: emailSchema, password: passwordInput }))
     .mutation(async ({ input, ctx }) => {
-      const key = `${ctx.req.ip}:${input.email.toLowerCase()}`;
-      const now = Date.now();
-      const attempt = await readLoginAttempts(key);
-      if (attempt && attempt.count >= MAX_LOGIN_ATTEMPTS && attempt.resetAt > now) {
+      const key = `${ctx.req.ip}:${input.email}`;
+      const attempt = await stateStore.incr(`auth:login-count:${key}`, LOGIN_WINDOW_MS);
+      if (attempt > MAX_LOGIN_ATTEMPTS) {
         throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Too many login attempts. Try again later." });
       }
 
       const user = await ctx.prisma.user.findUnique({ where: { email: input.email } });
       if (!user || !user.passwordHash) {
-        await recordFailedLogin(key);
         throw new TRPCError({ code: "UNAUTHORIZED" });
       }
 
       const valid = await bcrypt.compare(input.password, user.passwordHash);
       if (!valid) {
-        await recordFailedLogin(key);
         throw new TRPCError({ code: "UNAUTHORIZED" });
       }
 
-      await clearLoginAttempts(key);
-
-      const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "15m" });
-      const refreshToken = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "7d" });
-
-      return {
-        user: {
+      const tokens = await beginAuthSession(user.id, user.authVersion);
+      if (!("mfaRequired" in tokens)) await clearLoginAttempts(key);
+      return authResponse(ctx, {
           id: user.id,
           email: user.email,
           name: user.name,
           role: user.role,
           tier: await resolveEffectiveTier(ctx.prisma, user.id),
-        },
-        token,
-        refreshToken,
-      };
+      }, tokens);
+    }),
+
+  completeMfa: authTransportProcedure
+    .input(z.object({ challengeToken: z.string().max(200), code: z.string().trim().min(1).max(64) }))
+    .mutation(async ({ input, ctx }) => {
+      const { user, tokens } = await mfaAction(() => completeMfaSession(input.challengeToken, input.code));
+      await clearLoginAttempts(`${ctx.req.ip}:${user.email.toLowerCase()}`);
+      return authResponse(ctx, { id: user.id, email: user.email, name: user.name, role: user.role, tier: await resolveEffectiveTier(ctx.prisma, user.id) }, tokens);
     }),
 
   me: protectedProcedure
@@ -157,161 +134,130 @@ export const authRouter = router({
       };
     }),
 
-  refresh: publicProcedure
-    .input(z.object({ refreshToken: z.string() }))
+  refresh: authTransportProcedure
+    .input(z.object({ refreshToken: z.string().max(4096).optional() }).default({}))
     .mutation(async ({ input, ctx }) => {
+      const browser = isBrowserAuth(ctx.req);
       try {
-        const payload = jwt.verify(input.refreshToken, JWT_SECRET) as unknown as { userId: string };
-        const user = await ctx.prisma.user.findUnique({ where: { id: payload.userId } });
-        if (!user) throw new TRPCError({ code: "UNAUTHORIZED" });
-
-        const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "15m" });
-        const newRefreshToken = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "7d" });
-
-        return {
-          user: {
+        const refreshToken = browser ? readRefreshCookie(ctx.req) : input.refreshToken;
+        if (!refreshToken) throw new InvalidAuthTokenError();
+        const { user, tokens } = await rotateAuthSession(refreshToken);
+        return authResponse(ctx, {
             id: user.id,
             email: user.email,
             name: user.name,
             role: user.role,
             tier: await resolveEffectiveTier(ctx.prisma, user.id),
-          },
-          token,
-          refreshToken: newRefreshToken,
-        };
-      } catch {
+        }, tokens);
+      } catch (error) {
+        if (!(error instanceof InvalidAuthTokenError)) throw error;
+        if (browser) setRefreshCookie(ctx.res, null);
         throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid or expired refresh token" });
       }
     }),
 
-  ssoUrl: publicProcedure
+  logout: authTransportProcedure.mutation(async ({ ctx }) => {
+    if (isBrowserAuth(ctx.req)) {
+      const cookie = readRefreshCookie(ctx.req);
+      if (cookie) await revokeRefreshToken(cookie);
+      setRefreshCookie(ctx.res, null);
+    }
+    if (ctx.userId && ctx.authSessionId) await revokeAuthSession(ctx.authSessionId, ctx.userId);
+    return { success: true };
+  }),
+
+  ssoUrl: authTransportProcedure
     .input(z.object({ provider: z.enum(["google", "github"]) }))
-    .query(async ({ input }) => {
-      const client = SSO_CLIENTS[input.provider];
-      if (!client || !client.clientId) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: `${input.provider} SSO not configured` });
-      }
+    .mutation(({ input, ctx }) => oauthAction(() => startOAuthAttempt(ctx, input.provider))),
 
-      const state = await generateState(input.provider);
-      const params = new URLSearchParams({
-        client_id: client.clientId,
-        redirect_uri: `${APP_URL}/auth/callback`,
-        response_type: "code",
-        scope: client.scopes.join(" "),
-        state,
-        ...(input.provider === "google" ? { access_type: "offline", prompt: "consent" } : {}),
-      });
-
-      return { url: `${client.authorizeUrl}?${params.toString()}`, state };
-    }),
-
-  ssoCallback: publicProcedure
+  ssoCallback: authTransportProcedure
     .input(z.object({
       provider: z.enum(["google", "github"]),
-      code: z.string(),
-      state: z.string(),
+      purpose: z.enum(["login", "link", "security"]).default("login"),
+      code: z.string().min(1).max(4096).optional(),
+      state: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+      error: z.string().min(1).max(200).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
-      const client = SSO_CLIENTS[input.provider];
-      if (!client || !client.clientId) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: `${input.provider} SSO not configured` });
-      }
-
-      if (!(await verifyState(input.state, input.provider))) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid or expired state parameter" });
-      }
-
-      const tokenRes = await fetch(client.tokenUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({
-          code: input.code,
-          client_id: client.clientId,
-          client_secret: client.clientSecret,
-          redirect_uri: `${APP_URL}/auth/callback`,
-          grant_type: "authorization_code",
-        }),
-      });
-
-      if (!tokenRes.ok) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Failed to exchange authorization code" });
-      }
-
-      const tokenData = await tokenRes.json() as any;
-      const accessToken = tokenData.access_token;
-
-      const userRes = await fetch(client.userUrl, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-
-      if (!userRes.ok) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Failed to fetch user profile" });
-      }
-
-      const profile = await userRes.json() as any;
-      const email = profile.email || profile.login + "@github.com";
-      const name = profile.name || profile.login || email.split("@")[0];
-      const avatarUrl = profile.picture || profile.avatar_url;
-
-      const providerAccountId = input.provider === "google" ? profile.id : String(profile.id);
-
-      const existingAccount = await ctx.prisma.account.findUnique({
-        where: {
-          provider_providerAccountId: {
-            provider: input.provider,
-            providerAccountId,
-          },
-        },
-        include: { user: true },
-      });
-
-      let user;
-      if (existingAccount) {
-        user = existingAccount.user;
-        await ctx.prisma.account.update({
-          where: { id: existingAccount.id },
-          data: { accessToken },
-        });
-      } else {
-        const existingUser = await ctx.prisma.user.findUnique({ where: { email } });
-        if (existingUser) {
-          user = existingUser;
-        } else {
-          user = await ctx.prisma.user.create({
-            data: { email, name, avatarUrl },
-          });
+      if (input.purpose !== "login" && (!ctx.userId || !ctx.authSessionId)) throw new TRPCError({ code: "UNAUTHORIZED" });
+      const attempt = await consumeOAuthAttempt(ctx, input.state, input.provider, input.purpose);
+      if (input.error || !input.code) throw new TRPCError({ code: "BAD_REQUEST", message: "Provider sign in was cancelled or denied. Restart sign in." });
+      const exchange = { provider: input.provider, code: input.code, redirectUri: attempt.redirectUri, codeVerifier: attempt.codeVerifier };
+      if (input.purpose === "security") {
+        if (!attempt.security) throw new TRPCError({ code: "FORBIDDEN" });
+        const passkeyBinding = attempt.security.action === "passkey_enroll" ? newWebAuthnBinding() : undefined;
+        const result = await webauthnAction(() => oauthAction(() => mfaAction(() => completeProviderConfirmation(exchange, attempt.security!, passkeyBinding?.bindingHash)), "FORBIDDEN"));
+        if (result.kind === "mfa_enrollment") return result;
+        if (result.kind === "passkey_enrollment") {
+          if (!passkeyBinding) throw new TRPCError({ code: "FORBIDDEN" });
+          setWebAuthnCookie(ctx.res, result.options.challenge, passkeyBinding.verifier);
+          return result;
         }
-        await ctx.prisma.account.create({
-          data: {
-            userId: user.id,
-            provider: input.provider,
-            providerAccountId,
-            accessToken,
-          },
-        });
+        if (result.kind === "provider_link") {
+          const next = await oauthAction(() => startOAuthAttempt(ctx, result.provider, result.binding), "FORBIDDEN");
+          return { kind: "provider_link" as const, provider: result.provider, url: next.url };
+        }
+        const { user, tokens } = result;
+        return { kind: "complete" as const, ...authResponse(ctx, { id: user.id, email: user.email, name: user.name, role: user.role, tier: await resolveEffectiveTier(ctx.prisma, user.id) }, tokens) };
       }
-
-      const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "15m" });
-      const refreshToken = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "7d" });
-
-      return {
-        user: { id: user.id, email: user.email, name: user.name, role: user.role, tier: user.tier, avatarUrl: user.avatarUrl },
-        token,
-        refreshToken,
-      };
+      const result = attempt.link
+        ? await oauthAction(() => mfaAction(() => completeOAuthLink(exchange, attempt.link!)), "FORBIDDEN")
+        : await oauthAction(() => AuthService.oauth2Login(exchange));
+      if ("mfaRequired" in result) return result;
+      const { user, tokens } = result;
+      return authResponse(ctx, { id: user.id, email: user.email, name: user.name, role: user.role, tier: await resolveEffectiveTier(ctx.prisma, user.id) }, tokens);
     }),
+
+  startProviderConfirmation: authenticatedProcedure
+    .input(z.discriminatedUnion("action", [
+      z.object({ provider: z.enum(["google", "github"]), action: z.enum(["mfa_enroll", "mfa_disable", "link_google", "link_github", "passkey_enroll"]), token: z.string().trim().min(1).max(64).optional() }).strict(),
+      z.object({ provider: z.enum(["google", "github"]), action: z.literal("passkey_remove"), targetCredentialId: z.string().uuid(), token: z.string().trim().min(1).max(64).optional() }).strict(),
+    ]))
+    .mutation(async ({ input, ctx }) => {
+      if (!isBrowserAuth(ctx.req) || !ctx.authSessionId) throw new TRPCError({ code: "FORBIDDEN", message: "Provider confirmation requires a trusted browser session" });
+      const binding = await oauthAction(() => mfaAction(() => authorizeProviderConfirmation(ctx.userId!, ctx.authSessionId!, input.provider, input.action, input.token, "targetCredentialId" in input ? input.targetCredentialId : undefined)), "FORBIDDEN");
+      return oauthAction(() => startOAuthAttempt(ctx, input.provider, binding, binding.action), "FORBIDDEN");
+    }),
+
+  confirmProviderMfa: authenticatedProcedure
+    .input(z.object({ enrollmentToken: z.string().min(1).max(200), token: z.string().trim().regex(/^\d{6}$/) }))
+    .mutation(async ({ input, ctx }) => {
+      if (!isBrowserAuth(ctx.req) || !ctx.authSessionId) throw new TRPCError({ code: "FORBIDDEN", message: "Provider confirmation requires a trusted browser session" });
+      ctx.res.header("Cache-Control", "no-store");
+      const { user, tokens, recoveryCodes } = await oauthAction(() => mfaAction(() => confirmProviderMfaEnrollment(ctx.userId!, ctx.authSessionId!, input.enrollmentToken, input.token)), "FORBIDDEN");
+      return { ...authResponse(ctx, { id: user.id, email: user.email, name: user.name, role: user.role, tier: await resolveEffectiveTier(ctx.prisma, user.id) }, tokens), recoveryCodes };
+    }),
+
+  linkProvider: authenticatedProcedure
+    .input(z.object({ provider: z.enum(["google", "github"]), currentPassword: passwordInput, token: z.string().trim().min(1).max(64).optional() }))
+    .mutation(async ({ input, ctx }) => {
+      if (!isBrowserAuth(ctx.req) || !ctx.authSessionId) throw new TRPCError({ code: "FORBIDDEN", message: "Provider linking requires a trusted browser session" });
+      const binding = await mfaAction(() => authorizeOAuthLink(ctx.userId!, ctx.authSessionId!, input.currentPassword, input.token));
+      return oauthAction(() => startOAuthAttempt(ctx, input.provider, binding));
+    }),
+
+  linkedProviders: authenticatedProcedure.query(async ({ ctx }) => {
+    ctx.res.header("Cache-Control", "no-store");
+    const user = await ctx.prisma.user.findUniqueOrThrow({ where: { id: ctx.userId! }, select: { passwordHash: true, mfaEnabled: true, accounts: { select: { provider: true, verifiedAt: true } } } });
+    return { passwordAvailable: !!user.passwordHash, mfaEnabled: user.mfaEnabled,
+      providers: ([{ id: "google", name: "Google" }, { id: "github", name: "GitHub" }] as const).map((provider) => {
+        const client = oauthClient(provider.id);
+        const accounts = user.accounts.filter((account) => account.provider === provider.id);
+        return { ...provider, configured: !!client.clientId && !!client.clientSecret, linked: accounts.some((account) => !!account.verifiedAt), legacy: accounts.some((account) => !account.verifiedAt) };
+      }),
+    };
+  }),
 
   ssoProviders: publicProcedure
     .query(async () => {
-      return [
-        { id: "google", name: "Google", configured: !!SSO_CLIENTS.google?.clientId },
-        { id: "github", name: "GitHub", configured: !!SSO_CLIENTS.github?.clientId },
-        { id: "saml", name: "SAML SSO", configured: !!process.env.SAML_ENTRY_POINT && !!process.env.SAML_CERT },
-      ];
+      return ([{ id: "google", name: "Google" }, { id: "github", name: "GitHub" }] as const).filter(({ id }) => {
+        const client = oauthClient(id);
+        return !!client.clientId && !!client.clientSecret;
+      });
     }),
 
   requestPasswordReset: publicProcedure
-    .input(z.object({ email: z.string().email() }))
+    .input(z.object({ email: emailSchema }))
     .mutation(async ({ input, ctx }) => {
       const user = await ctx.prisma.user.findUnique({ where: { email: input.email } });
       if (!user || !user.passwordHash) {
@@ -346,7 +292,7 @@ export const authRouter = router({
     }),
 
   resetPassword: publicProcedure
-    .input(z.object({ token: z.string(), newPassword: z.string().min(8) }))
+    .input(z.object({ token: z.string().max(256), newPassword: passwordInput.refine((value) => value.length >= 8, "Password must contain at least 8 characters") }))
     .mutation(async ({ input, ctx }) => {
       const tokenHash = crypto.createHash("sha256").update(input.token).digest("hex");
       const user = await ctx.prisma.user.findFirst({
@@ -358,16 +304,20 @@ export const authRouter = router({
       }
 
       const passwordHash = await bcrypt.hash(input.newPassword, 12);
-      await ctx.prisma.user.update({
-        where: { id: user.id },
-        data: { passwordHash, passwordResetToken: null, passwordResetExpiresAt: null },
+      await ctx.prisma.$transaction(async (db) => {
+        const changed = await db.user.updateMany({
+          where: { id: user.id, passwordResetToken: tokenHash, passwordResetExpiresAt: { gt: new Date() } },
+          data: { passwordHash, passwordResetToken: null, passwordResetExpiresAt: null, authVersion: { increment: 1 } },
+        });
+        if (changed.count !== 1) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid or expired reset token" });
+        await db.authSession.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
       });
 
       return { success: true };
     }),
 
-  changePassword: protectedProcedure
-    .input(z.object({ currentPassword: z.string(), newPassword: z.string().min(8) }))
+  changePassword: authenticatedProcedure
+    .input(z.object({ currentPassword: passwordInput, newPassword: passwordInput.refine((value) => value.length >= 8, "Password must contain at least 8 characters") }))
     .mutation(async ({ input, ctx }) => {
       const user = await ctx.prisma.user.findUnique({ where: { id: ctx.userId! } });
       if (!user || !user.passwordHash) {
@@ -378,164 +328,205 @@ export const authRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: "Current password is incorrect" });
       }
       const passwordHash = await bcrypt.hash(input.newPassword, 12);
-      await ctx.prisma.user.update({ where: { id: user.id }, data: { passwordHash } });
+      await ctx.prisma.$transaction(async (db) => {
+        const changed = await db.user.updateMany({
+          where: { id: user.id, passwordHash: user.passwordHash, authVersion: user.authVersion },
+          data: { passwordHash, passwordResetToken: null, passwordResetExpiresAt: null, authVersion: { increment: 1 } },
+        });
+        if (changed.count !== 1) throw new TRPCError({ code: "CONFLICT", message: "Credentials changed. Sign in again." });
+        await db.authSession.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
+      });
       return { success: true };
     }),
 
   samlMetadata: publicProcedure
-    .input(z.object({ orgId: z.string() }))
+    .input(samlOrgInput)
     .query(async ({ input, ctx }) => {
       const org = await ctx.prisma.org.findUnique({ where: { id: input.orgId } });
       if (!org) throw new TRPCError({ code: "NOT_FOUND" });
-
-      const config = org.samlConfig as Record<string, unknown> | null;
-      if (!config) throw new TRPCError({ code: "BAD_REQUEST", message: "SAML not configured for this organization" });
-
-      return {
-        entityId: `urn:flowmind:${org.id}`,
-        acsUrl: `${APP_URL}/api/auth/saml/callback?orgId=${org.id}`,
-        metadataUrl: `${APP_URL}/api/auth/saml/metadata?orgId=${org.id}`,
-        idpEntityId: config.idpEntityId,
-        idpSsoUrl: config.idpSsoUrl,
-        idpCertificate: config.idpCertificate,
-      };
+      await samlAction(async () => parseSamlConfig(org.samlConfig));
+      return { entityId: `urn:flowmind:${org.id}`, acsUrl: samlAcsUrl(), metadataUrl: `${samlApiOrigin()}/auth/saml/metadata/${org.id}` };
     }),
 
-  samlLogin: publicProcedure
-    .input(z.object({ orgId: z.string() }))
+  samlLogin: authTransportProcedure
+    .input(samlOrgInput)
     .mutation(async ({ input, ctx }) => {
-      const org = await ctx.prisma.org.findUnique({ where: { id: input.orgId } });
-      if (!org) throw new TRPCError({ code: "NOT_FOUND" });
-
-      const config = org.samlConfig as Record<string, unknown> | null;
-      if (!config) throw new TRPCError({ code: "BAD_REQUEST", message: "SAML not configured" });
-
-      const { AuthService } = await import("@flowmind/auth");
-      const relayState = crypto.randomBytes(24).toString("hex");
-
-      try {
-        const url = await AuthService.samlBuildLoginUrl(input.orgId, config as never, relayState);
-        return { url, relayState };
-      } catch (err: any) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: err.message ?? "Failed to build SAML login request" });
-      }
+      return samlAction(() => startSamlAttempt(ctx, input.orgId));
     }),
 
-  samlCallback: publicProcedure
-    .input(z.object({
-      orgId: z.string(),
-      samlResponse: z.string(),
-      relayState: z.string().optional(),
-    }))
+  samlCallback: authTransportProcedure
+    .input(z.object({ state: z.string().max(100), handoffToken: z.string().max(200), purpose: z.enum(["login", "link"]).default("login") }).strict())
     .mutation(async ({ input, ctx }) => {
-      const org = await ctx.prisma.org.findUnique({ where: { id: input.orgId } });
-      if (!org) throw new TRPCError({ code: "NOT_FOUND" });
-
-      const config = org.samlConfig as Record<string, unknown> | null;
-      if (!config) throw new TRPCError({ code: "BAD_REQUEST", message: "SAML not configured" });
-
-      const { AuthService } = await import("@flowmind/auth");
-
-      let profile;
-      try {
-        profile = await AuthService.samlValidateCallback(input.orgId, config as never, input.samlResponse, input.relayState);
-      } catch (err: any) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: err.message ?? "SAML authentication failed" });
+      if (input.purpose === "link" && (!ctx.userId || !ctx.authSessionId)) throw new TRPCError({ code: "UNAUTHORIZED" });
+      const attempt = await samlAction(() => consumeSamlAttempt(ctx, input.state, input.handoffToken, input.purpose));
+      if (input.purpose === "link") {
+        if (!attempt.binding) throw new TRPCError({ code: "FORBIDDEN" });
+        const result = await samlAction(() => oauthAction(() => linkSamlProof(attempt.proof, attempt.binding!), "FORBIDDEN"));
+        return authResponse(ctx, { id: result.user.id, email: result.user.email, name: result.user.name, role: result.user.role,
+          tier: await resolveEffectiveTier(ctx.prisma, result.user.id) }, result.tokens);
       }
-
-      try {
-        const result = await AuthService.samlSSOLogin({
-          orgId: input.orgId,
-          email: profile.email,
-          name: profile.name,
-          nameId: profile.nameId,
-        });
-        return result;
-      } catch (err: any) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: err.message ?? "SAML authentication failed" });
-      }
+      const result = await samlAction(() => AuthService.samlSSOLogin(attempt.proof));
+      if ("mfaRequired" in result) return result;
+      return authResponse(ctx, { id: result.user.id, email: result.user.email, name: result.user.name, role: result.user.role,
+        tier: await resolveEffectiveTier(ctx.prisma, result.user.id) }, result.tokens);
     }),
 
-  setupSaml: protectedProcedure
+  linkSaml: authenticatedProcedure
+    .input(samlOrgInput.extend({ currentPassword: passwordInput, token: z.string().trim().min(1).max(64).optional() }))
+    .mutation(async ({ input, ctx }) => {
+      if (!isBrowserAuth(ctx.req) || !ctx.authSessionId) throw new TRPCError({ code: "FORBIDDEN" });
+      const member = await ctx.prisma.orgMember.findUnique({ where: { orgId_userId: { orgId: input.orgId, userId: ctx.userId! } } });
+      if (!member) throw new TRPCError({ code: "FORBIDDEN", message: "Organization membership is required to link an identity" });
+      const binding = await mfaAction(() => authorizeOAuthLink(ctx.userId!, ctx.authSessionId!, input.currentPassword, input.token));
+      return samlAction(() => startSamlAttempt(ctx, input.orgId, binding));
+    }),
+
+  samlOrganizations: authenticatedProcedure.query(async ({ ctx }) => {
+    ctx.res.header("Cache-Control", "no-store");
+    const members = await ctx.prisma.orgMember.findMany({ where: { userId: ctx.userId! }, select: { role: true,
+      org: { select: { id: true, name: true, samlConfig: true, samlIdentities: { where: { userId: ctx.userId! }, select: { id: true } } } } } });
+    return members.map(({ role, org }) => ({ id: org.id, name: org.name, role, configured: !!org.samlConfig, linked: org.samlIdentities.length > 0 }));
+  }),
+
+  samlSettings: authenticatedProcedure.input(samlOrgInput).query(async ({ input, ctx }) => {
+    ctx.res.header("Cache-Control", "no-store");
+    const member = await ctx.prisma.orgMember.findUnique({ where: { orgId_userId: { orgId: input.orgId, userId: ctx.userId! } }, include: { org: true } });
+    if (member?.role !== "OWNER") throw new TRPCError({ code: "FORBIDDEN", message: "Only org owner can configure SAML" });
+    return { config: member.org.samlConfig ? await samlAction(async () => parseSamlConfig(member.org.samlConfig)) : null,
+      entityId: `urn:flowmind:${input.orgId}`, acsUrl: samlAcsUrl(), metadataUrl: `${samlApiOrigin()}/auth/saml/metadata/${input.orgId}` };
+  }),
+
+  setupSaml: authenticatedProcedure
     .input(z.object({
-      orgId: z.string(),
-      idpEntityId: z.string(),
-      idpSsoUrl: z.string(),
-      idpCertificate: z.string(),
+      orgId: samlOrgInput.shape.orgId,
+      idpEntityId: z.string().min(1).max(1024),
+      idpSsoUrl: z.string().min(1).max(2048),
+      idpCertificate: z.string().min(1).max(16_384),
       attributeMapping: z.object({
-        email: z.string().optional(),
-        name: z.string().optional(),
-      }).optional(),
-    }))
+        email: z.string().min(1).max(200).default("email"),
+        name: z.string().min(1).max(200).default("name"),
+      }).strict().optional(),
+    }).strict())
     .mutation(async ({ input, ctx }) => {
-      const membership = await ctx.prisma.orgMember.findUnique({
-        where: { orgId_userId: { orgId: input.orgId, userId: ctx.userId! } },
+      const { orgId, ...configuration } = input;
+      await ctx.prisma.$transaction(async (db) => {
+        await db.$queryRaw`SELECT "id" FROM "orgs" WHERE "id" = ${orgId} FOR UPDATE`;
+        const member = await db.orgMember.findUnique({ where: { orgId_userId: { orgId, userId: ctx.userId! } } });
+        if (member?.role !== "OWNER") throw new TRPCError({ code: "FORBIDDEN", message: "Only org owner can configure SAML" });
+        const config = await samlAction(async () => parseSamlConfig(configuration));
+        await db.org.update({ where: { id: orgId }, data: { samlConfig: config } });
       });
-      if (!membership || membership.role !== "OWNER") {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Only org owner can configure SAML" });
-      }
-
-      await ctx.prisma.org.update({
-        where: { id: input.orgId },
-        data: {
-          samlConfig: {
-            idpEntityId: input.idpEntityId,
-            idpSsoUrl: input.idpSsoUrl,
-            idpCertificate: input.idpCertificate,
-            attributeMapping: input.attributeMapping ?? { email: "email", name: "name" },
-          },
-        },
-      });
-
       return { success: true };
     }),
 
-  setupMfa: protectedProcedure
-    .mutation(async ({ ctx }) => {
-      const { AuthService } = await import("@flowmind/auth");
-      return AuthService.setupMfaTOTP(ctx.userId!);
+  setupMfa: authenticatedProcedure
+    .input(z.object({ currentPassword: passwordInput }))
+    .mutation(async ({ ctx, input }) => {
+      return mfaAction(() => AuthService.setupMfaTOTP(ctx.userId!, input.currentPassword));
     }),
 
   getMfaStatus: protectedProcedure
     .query(async ({ ctx }) => {
       const user = await ctx.prisma.user.findUnique({
         where: { id: ctx.userId! },
-        select: { mfaEnabled: true, mfaSecret: true },
+        select: { mfaEnabled: true, mfaPendingExpiresAt: true, passwordHash: true },
       });
-      return { enabled: !!user?.mfaEnabled, pendingSetup: !!user?.mfaSecret };
+      return { enabled: !!user?.mfaEnabled, pendingSetup: !!user?.mfaPendingExpiresAt && user.mfaPendingExpiresAt > new Date(), passwordAvailable: !!user?.passwordHash };
     }),
 
-  verifyMfa: protectedProcedure
-    .input(z.object({ token: z.string() }))
-    .mutation(async ({ input, ctx }) => {
-      const { AuthService } = await import("@flowmind/auth");
-      return AuthService.verifyMfaTOTP(ctx.userId!, input.token);
-    }),
-
-  confirmMfa: protectedProcedure
-    .input(z.object({ token: z.string() }))
-    .mutation(async ({ input, ctx }) => {
-      const { AuthService } = await import("@flowmind/auth");
-      return AuthService.confirmMfaTOTP(ctx.userId!, input.token);
-    }),
-
-  disableMfa: protectedProcedure
+  webauthnAuthOptions: authTransportProcedure
+    .input(z.object({}).strict().default({}))
     .mutation(async ({ ctx }) => {
-      const { AuthService } = await import("@flowmind/auth");
-      await AuthService.disableMfaTOTP(ctx.userId!);
-      return { success: true };
+      requireWebAuthnBrowser(ctx.req);
+      await limitPasskeyAttempts(ctx.req.ip, "options");
+      const binding = newWebAuthnBinding();
+      const options = await AuthService.getWebAuthnAuthOptions(binding.bindingHash);
+      setWebAuthnCookie(ctx.res, options.challenge, binding.verifier);
+      return options;
     }),
 
-  registerWebauthn: protectedProcedure
-    .mutation(async ({ ctx }) => {
-      const { AuthService } = await import("@flowmind/auth");
-      return AuthService.registerWebAuthn(ctx.userId!);
-    }),
-
-  verifyWebauthn: protectedProcedure
-    .input(z.object({ credential: z.record(z.unknown()) }))
+  verifyMfa: authenticatedProcedure
+    .input(mfaSecurityInput)
     .mutation(async ({ input, ctx }) => {
-      const { AuthService } = await import("@flowmind/auth");
-      return AuthService.verifyWebAuthn(ctx.userId!, input.credential);
+      return mfaAction(() => AuthService.verifyMfaTOTP(ctx.userId!, input.currentPassword, input.token));
+    }),
+
+  confirmMfa: authenticatedProcedure
+    .input(mfaSecurityInput)
+    .mutation(async ({ input, ctx }) => {
+      isBrowserAuth(ctx.req);
+      const { recoveryCodes, tokens } = await mfaAction(() => AuthService.confirmMfaTOTP(ctx.userId!, input.currentPassword, input.token));
+      const user = await ctx.prisma.user.findUniqueOrThrow({ where: { id: ctx.userId! }, select: { id: true, email: true, name: true, role: true, tier: true } });
+      return { ...authResponse(ctx, { ...user, tier: await resolveEffectiveTier(ctx.prisma, ctx.userId!) }, tokens), recoveryCodes };
+    }),
+
+  disableMfa: authenticatedProcedure
+    .input(mfaSecurityInput)
+    .mutation(async ({ ctx, input }) => {
+      isBrowserAuth(ctx.req);
+      const { tokens } = await mfaAction(() => AuthService.disableMfaTOTP(ctx.userId!, input.currentPassword, input.token));
+      const user = await ctx.prisma.user.findUniqueOrThrow({ where: { id: ctx.userId! }, select: { id: true, email: true, name: true, role: true, tier: true } });
+      return authResponse(ctx, { ...user, tier: await resolveEffectiveTier(ctx.prisma, ctx.userId!) }, tokens);
+    }),
+
+  registerWebauthn: authenticatedProcedure
+    .input(passkeySecurityInput)
+    .mutation(async ({ ctx, input }) => {
+      requireWebAuthnBrowser(ctx.req);
+      if (!ctx.authSessionId) throw new TRPCError({ code: "UNAUTHORIZED" });
+      const binding = newWebAuthnBinding();
+      const options = await mfaAction(() => oauthAction(() => AuthService.registerWebAuthn(ctx.userId!, ctx.authSessionId!, input.currentPassword, binding.bindingHash, input.token), "FORBIDDEN"));
+      setWebAuthnCookie(ctx.res, options.challenge, binding.verifier);
+      return options;
+    }),
+
+  verifyWebauthn: authenticatedProcedure
+    .input(z.object({ credential: webauthnRegistrationResponseSchema }).strict())
+    .mutation(async ({ input, ctx }) => {
+      if (!ctx.authSessionId) throw new TRPCError({ code: "UNAUTHORIZED" });
+      const binding = readWebAuthnBinding(ctx.req, input.credential.response.clientDataJSON, "registration");
+      const result = await webauthnAction(() => oauthAction(() => AuthService.verifyWebAuthn(ctx.userId!, ctx.authSessionId!, input.credential, binding.bindingHash), "FORBIDDEN"));
+      const response = authResponse(ctx, { id: result.user.id, email: result.user.email, name: result.user.name, role: result.user.role,
+        tier: await resolveEffectiveTier(ctx.prisma, result.user.id) }, result.tokens);
+      setWebAuthnCookie(ctx.res, binding.challenge, null);
+      return response;
+    }),
+
+  passkeys: authenticatedProcedure.query(async ({ ctx }) => {
+    ctx.res.header("Cache-Control", "no-store");
+    const user = await ctx.prisma.user.findUniqueOrThrow({ where: { id: ctx.userId! }, select: { passwordHash: true, mfaEnabled: true } });
+    const credentials = await ctx.prisma.webAuthnCredential.findMany({ where: { userId: ctx.userId! }, orderBy: { createdAt: "asc" },
+      select: { id: true, createdAt: true, lastUsedAt: true, credentialDeviceType: true, credentialBackedUp: true } });
+    return { passwordAvailable: !!user.passwordHash, mfaEnabled: user.mfaEnabled, credentials };
+  }),
+
+  removePasskey: authenticatedProcedure.input(passkeySecurityInput.extend({ id: z.string().uuid() })).mutation(async ({ ctx, input }) => {
+    requireWebAuthnBrowser(ctx.req);
+    if (!ctx.authSessionId) throw new TRPCError({ code: "UNAUTHORIZED" });
+    const result = await webauthnAction(() => mfaAction(() => oauthAction(() => removeWebAuthnCredential(ctx.userId!, ctx.authSessionId!, input.id, input.currentPassword, input.token), "FORBIDDEN")));
+    return authResponse(ctx, { id: result.user.id, email: result.user.email, name: result.user.name, role: result.user.role,
+      tier: await resolveEffectiveTier(ctx.prisma, result.user.id) }, result.tokens);
+  }),
+
+  verifyWebauthnLogin: authTransportProcedure
+    .input(z.object({ credential: webauthnAuthenticationResponseSchema }).strict())
+    .mutation(async ({ input, ctx }) => {
+      requireWebAuthnBrowser(ctx.req);
+      await limitPasskeyAttempts(ctx.req.ip, "verify");
+      const binding = readWebAuthnBinding(ctx.req, input.credential.response.clientDataJSON, "authentication");
+      const result = await webauthnAction(() => AuthService.verifyWebAuthnLogin(input.credential, binding.bindingHash));
+      if ("mfaRequired" in result) {
+        setWebAuthnCookie(ctx.res, binding.challenge, null);
+        return result;
+      }
+      const response = authResponse(ctx, {
+        id: result.user.id,
+        email: result.user.email,
+        name: result.user.name,
+        role: result.user.role,
+        tier: await resolveEffectiveTier(ctx.prisma, result.user.id),
+      }, result.tokens);
+      setWebAuthnCookie(ctx.res, binding.challenge, null);
+      return response;
     }),
 });

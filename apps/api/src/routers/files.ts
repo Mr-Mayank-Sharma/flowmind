@@ -1,64 +1,139 @@
-import { z } from "zod";
+import { WorkspaceError, parseRelativePath, type RelativePath, type TenantWorkspace, type WorkspaceEntryWithMetadata } from "@flowmind/workspace";
 import { TRPCError } from "@trpc/server";
+import { z } from "zod";
 import { router, protectedProcedure } from "../middleware/trpc";
-import fs from "fs";
-import path from "path";
-import os from "os";
+import { withOwnerWorkspace } from "../services/tenant-workspace";
 
-const BASE_WORKSPACE = path.resolve(
-  process.env.WORKSPACE_ROOT || path.join(os.homedir(), ".flowmind", "workspace"),
-);
-
+const MAX_TREE_DEPTH = 4;
+const MAX_CHILDREN = 50;
 const BLOCKED_PATTERNS = [/^\.env/i, /secret/i, /credential/i, /\.pem$/i, /\.key$/i];
 
-function workspaceRoot(userId: string): string {
-  const root = path.join(BASE_WORKSPACE, userId);
-  fs.mkdirSync(root, { recursive: true });
-  return root;
+type FileTreeEntry =
+  | { name: string; type: "file"; size: number; modifiedAt: string }
+  | { name: string; type: "folder"; children: FileTreeEntry[] }
+  | { name: "..."; type: "more" };
+
+function normalizePublicPath(input: string): string {
+  return input.replace(/^[/\\]+/, "").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
 }
 
-function safeResolve(root: string, relPath: string): string | null {
-  if (relPath === "/" || relPath === "") return root;
-  const resolved = path.resolve(root, relPath.replace(/^[/\\]+/, ""));
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-    return null;
-  }
-  return resolved;
+function isBlockedComponent(component: string): boolean {
+  return BLOCKED_PATTERNS.some((pattern) => pattern.test(component));
 }
 
-function assertNotBlocked(relPath: string): void {
-  const base = path.basename(relPath);
-  if (BLOCKED_PATTERNS.some((p) => p.test(base))) {
+function assertNotBlocked(input: string): void {
+  const normalized = normalizePublicPath(input);
+  if (normalized.split("/").some(isBlockedComponent)) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Access to this file is not allowed" });
   }
 }
 
-function buildTree(dirPath: string, depth: number = 0, maxDepth: number = 4): any[] {
-  if (depth > maxDepth) return [{ name: "...", type: "more" as const }];
+function parsePublicFilePath(input: string, operation: "read" | "write" | "delete"): RelativePath {
   try {
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    return entries
-      .filter((e) => !e.name.startsWith("."))
-      .slice(0, 50)
-      .map((entry) => {
-        const fullPath = path.join(dirPath, entry.name);
-        if (entry.isDirectory()) {
-          return {
-            name: entry.name,
-            type: "folder" as const,
-            children: buildTree(fullPath, depth + 1, maxDepth),
-          };
-        }
-        const stat = fs.statSync(fullPath);
-        return {
-          name: entry.name,
-          type: "file" as const,
-          size: stat.size,
-          modifiedAt: stat.mtime.toISOString(),
-        };
+    assertNotBlocked(input);
+    return parseRelativePath(normalizePublicPath(input));
+  } catch (error) {
+    throw workspaceErrorToTrpc(error, operation);
+  }
+}
+
+function parsePublicDirectoryPath(input: string): RelativePath | null {
+  try {
+    const normalized = normalizePublicPath(input);
+    if (!normalized) return null;
+    assertNotBlocked(normalized);
+    return parseRelativePath(normalized);
+  } catch (error) {
+    throw workspaceErrorToTrpc(error, "list");
+  }
+}
+
+function workspaceErrorToTrpc(error: unknown, operation: "list" | "read" | "write" | "delete"): TRPCError {
+  if (error instanceof TRPCError) return error;
+  if (!(error instanceof WorkspaceError)) {
+    return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: `Failed to ${operation} workspace file` });
+  }
+
+  switch (error.code) {
+    case "INVALID_PATH":
+    case "OUTSIDE_ROOT":
+      return new TRPCError({
+        code: operation === "list" || operation === "write" ? "BAD_REQUEST" : "NOT_FOUND",
+        message: operation === "list" ? "Invalid directory" : operation === "write" ? "Invalid file path" : "File not found",
       });
-  } catch {
-    return [];
+    case "NOT_FOUND":
+      return new TRPCError({
+        code: "NOT_FOUND",
+        message: operation === "list" ? "Invalid directory" : "File not found",
+      });
+    case "NOT_REGULAR_FILE":
+      return new TRPCError({
+        code: operation === "list" ? "BAD_REQUEST" : "NOT_FOUND",
+        message: operation === "list" ? "Invalid directory" : "File not found",
+      });
+    case "SYMLINK_NOT_ALLOWED":
+      return new TRPCError({ code: "FORBIDDEN", message: "Access to this file is not allowed" });
+    case "LIMIT_EXCEEDED":
+      return new TRPCError({ code: "PAYLOAD_TOO_LARGE", message: "Workspace operation exceeds its configured limits" });
+    case "CONFINEMENT_UNAVAILABLE":
+      return new TRPCError({ code: "PRECONDITION_FAILED", message: "Workspace confinement is unavailable" });
+    case "INVALID_OWNER":
+    case "INVALID_ROOT":
+      return new TRPCError({ code: "PRECONDITION_FAILED", message: "Workspace is unavailable" });
+    case "IO_ERROR":
+      return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: `Failed to ${operation} workspace file` });
+    default:
+      return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: `Failed to ${operation} workspace file` });
+  }
+}
+
+async function withTenantWorkspace<T>(
+  ownerId: string,
+  operation: "list" | "read" | "write" | "delete",
+  action: (workspace: TenantWorkspace) => Promise<T>,
+): Promise<T> {
+  try {
+    return await withOwnerWorkspace(ownerId, action);
+  } catch (error) {
+    throw workspaceErrorToTrpc(error, operation);
+  }
+}
+
+function isVisibleEntry(entry: WorkspaceEntryWithMetadata): boolean {
+  return entry.path.split("/").every((component) => !component.startsWith(".") && !isBlockedComponent(component));
+}
+
+function parentPath(relativePath: string): string {
+  const separator = relativePath.lastIndexOf("/");
+  return separator === -1 ? "" : relativePath.slice(0, separator);
+}
+
+function fileName(relativePath: string): string {
+  const separator = relativePath.lastIndexOf("/");
+  return separator === -1 ? relativePath : relativePath.slice(separator + 1);
+}
+
+function buildTree(entries: readonly WorkspaceEntryWithMetadata[], directoryPath: string, depth = 0): FileTreeEntry[] {
+  if (depth > MAX_TREE_DEPTH) return [{ name: "...", type: "more" }];
+
+  return entries
+    .filter((entry) => parentPath(entry.path) === directoryPath && isVisibleEntry(entry))
+    .sort((left, right) => left.path.localeCompare(right.path))
+    .slice(0, MAX_CHILDREN)
+    .map((entry) => {
+      const name = fileName(entry.path);
+      if (entry.kind === "directory") {
+        return { name, type: "folder" as const, children: buildTree(entries, entry.path, depth + 1) };
+      }
+      return { name, type: "file" as const, size: entry.sizeBytes ?? 0, modifiedAt: entry.modifiedAt };
+    });
+}
+
+function ensureDirectoryExists(entries: readonly WorkspaceEntryWithMetadata[], directoryPath: RelativePath | null): void {
+  if (directoryPath === null) return;
+  const entry = entries.find((candidate) => candidate.path === directoryPath);
+  if (!entry || entry.kind !== "directory") {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid directory" });
   }
 }
 
@@ -66,47 +141,45 @@ export const filesRouter = router({
   list: protectedProcedure
     .input(z.object({ dir: z.string().default("/") }))
     .query(async ({ input, ctx }) => {
-      const root = workspaceRoot(ctx.userId!);
-      const basePath = safeResolve(root, input.dir);
-      if (!basePath || !fs.existsSync(basePath) || !fs.statSync(basePath).isDirectory()) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid directory" });
-      }
-      const tree = buildTree(basePath);
-      return { path: input.dir, children: tree };
+      const directoryPath = parsePublicDirectoryPath(input.dir);
+      return withTenantWorkspace(ctx.userId!, "list", async (workspace) => {
+        const entries = await workspace.listFiles({ includeMetadata: true });
+        ensureDirectoryExists(entries, directoryPath);
+        return { path: input.dir, children: buildTree(entries, directoryPath ?? "") };
+      });
     }),
 
   read: protectedProcedure
     .input(z.object({ file: z.string() }))
     .query(async ({ input, ctx }) => {
-      assertNotBlocked(input.file);
-      const root = workspaceRoot(ctx.userId!);
-      const filePath = safeResolve(root, input.file);
-      if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "File not found" });
-      }
-      try {
-        const content = fs.readFileSync(filePath, "utf-8");
-        const stat = fs.statSync(filePath);
-        return { content, size: stat.size, modifiedAt: stat.mtime.toISOString() };
-      } catch {
-        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Failed to read file" });
-      }
+      const filePath = parsePublicFilePath(input.file, "read");
+      return withTenantWorkspace(ctx.userId!, "read", async (workspace) => {
+        const result = await workspace.readFileWithMetadata(filePath);
+        return {
+          content: Buffer.from(result.content).toString("utf8"),
+          size: result.sizeBytes,
+          modifiedAt: result.modifiedAt,
+        };
+      });
+    }),
+
+  write: protectedProcedure
+    .input(z.object({ file: z.string(), content: z.string() }))
+    .mutation(async ({ input, ctx }) => {
+      const filePath = parsePublicFilePath(input.file, "write");
+      return withTenantWorkspace(ctx.userId!, "write", async (workspace) => {
+        await workspace.writeFile(filePath, input.content);
+        return { success: true };
+      });
     }),
 
   delete: protectedProcedure
     .input(z.object({ file: z.string() }))
     .mutation(async ({ input, ctx }) => {
-      assertNotBlocked(input.file);
-      const root = workspaceRoot(ctx.userId!);
-      const filePath = safeResolve(root, input.file);
-      if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "File not found" });
-      }
-      try {
-        fs.unlinkSync(filePath);
+      const filePath = parsePublicFilePath(input.file, "delete");
+      return withTenantWorkspace(ctx.userId!, "delete", async (workspace) => {
+        await workspace.deleteFile(filePath);
         return { success: true };
-      } catch {
-        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Failed to delete file" });
-      }
+      });
     }),
 });

@@ -1,5 +1,6 @@
 import { type LLMConfig } from "@flowmind/llm-router"
-import { providerRegistry } from "@flowmind/provider-registry"
+import { config } from "./config"
+import { providerCredentials, ProviderCredentialError } from "../services/provider-credentials"
 
 const LLM_PROVIDER_KEY_FIELDS = [
   ["openai", "openaiKey"],
@@ -20,13 +21,10 @@ const LLM_PROVIDER_KEY_FIELDS = [
   ["alibaba", "alibabaKey"],
 ] as const satisfies ReadonlyArray<readonly [providerId: string, field: keyof LLMConfig]>
 
-export function buildLLMConfig(base: LLMConfig = {}): LLMConfig {
-  const merged: LLMConfig = { ...base }
-  for (const [providerId, field] of LLM_PROVIDER_KEY_FIELDS) {
-    if (!merged[field]) {
-      const registryKey = providerRegistry.getApiKey(providerId)
-      if (registryKey) merged[field] = registryKey
-    }
-  }
-  return merged
+export async function buildLLMConfig(userId: string, providerId: string): Promise<LLMConfig> {
+  const credential = await providerCredentials.resolve(userId, providerId)
+  if (credential.source === "local") return { ollamaBaseUrl: config.ollamaBaseUrl }
+  const field = LLM_PROVIDER_KEY_FIELDS.find(([id]) => id === providerId)?.[1]
+  if (!field) throw new ProviderCredentialError("UNSUPPORTED_PROVIDER")
+  return { [field]: credential.apiKey }
 }

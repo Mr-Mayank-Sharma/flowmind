@@ -1,4 +1,6 @@
-import type { ProviderFacade, CompletionRequest, CompletionResult, CompletionChunk, StreamCallbacks, Message, Usage } from "../types"
+import type { ProviderFacade, CompletionRequest, CompletionResult, StreamCallbacks, Message, Usage } from "../types"
+import { InferenceProviderError } from "../errors"
+import { parseProviderData, providerLines, protectProvider, readProviderData } from "./response"
 
 interface OllamaChatRequest {
   model: string
@@ -59,15 +61,11 @@ export function createOllamaProvider(baseUrl?: string): ProviderFacade {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(ollamaReq),
-      signal: AbortSignal.timeout(120_000),
+      signal: req.signal ? AbortSignal.any([req.signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
     })
 
-    if (!res.ok) {
-      const text = await res.text()
-      throw new Error(`Ollama API error ${res.status}: ${text}`)
-    }
-
-    const data = (await res.json()) as OllamaChatResponse
+    const data = await readProviderData<OllamaChatResponse>(res)
+    if (!data.done) throw new InferenceProviderError("UPSTREAM_ERROR")
     const content = data.message?.content ?? ""
 
     const usage: Usage = {
@@ -102,63 +100,34 @@ export function createOllamaProvider(baseUrl?: string): ProviderFacade {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(ollamaReq),
-      signal: AbortSignal.timeout(300_000),
+      signal: req.signal ? AbortSignal.any([req.signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
     })
 
-    if (!res.ok) {
-      const text = await res.text()
-      const err = new Error(`Ollama API error ${res.status}: ${text}`)
-      callbacks.onError?.(err)
-      throw err
-    }
-
-    const reader = res.body?.getReader()
-    if (!reader) throw new Error("No response body")
-
-    const decoder = new TextDecoder()
-    let buffer = ""
     let fullContent = ""
     let finalModel = ollamaReq.model
     let finalUsage: Usage | undefined
+    let finished = false
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split("\n")
-        buffer = lines.pop() ?? ""
-
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed) continue
-
-          try {
-            const chunk = JSON.parse(trimmed) as OllamaChatResponse & { done: boolean }
-            finalModel = chunk.model
-
-            if (chunk.message?.content) {
-              fullContent += chunk.message.content
-              callbacks.onChunk?.({ delta: { content: chunk.message.content }, model: chunk.model, provider: "ollama" })
-            }
-
-            if (chunk.done) {
-              finalUsage = {
-                prompt_tokens: chunk.prompt_eval_count ?? 0,
-                completion_tokens: chunk.eval_count ?? 0,
-                total_tokens: (chunk.prompt_eval_count ?? 0) + (chunk.eval_count ?? 0),
-              }
-            }
-          } catch {}
-        }
+    for await (const line of providerLines(res, req.signal)) {
+      if (!line.trim()) continue
+      const chunk = parseProviderData<OllamaChatResponse>(line)
+      if (typeof chunk.done !== "boolean" || !chunk.model) throw new InferenceProviderError("UPSTREAM_ERROR")
+      finalModel = chunk.model
+      if (chunk.message?.content) {
+        fullContent += chunk.message.content
+        callbacks.onChunk?.({ delta: { content: chunk.message.content }, model: chunk.model, provider: "ollama" })
       }
-    } catch (e) {
-      const err = e instanceof Error ? e : new Error(String(e))
-      callbacks.onError?.(err)
-      throw err
+      if (chunk.done) {
+        finished = true
+        finalUsage = {
+          prompt_tokens: chunk.prompt_eval_count ?? 0,
+          completion_tokens: chunk.eval_count ?? 0,
+          total_tokens: (chunk.prompt_eval_count ?? 0) + (chunk.eval_count ?? 0),
+        }
+        break
+      }
     }
-
+    if (!finished) throw new InferenceProviderError("UPSTREAM_ERROR")
     const result: CompletionResult = {
       message: { role: "assistant", content: fullContent },
       finish_reason: "stop",
@@ -167,9 +136,8 @@ export function createOllamaProvider(baseUrl?: string): ProviderFacade {
       provider: "ollama",
     }
 
-    callbacks.onDone?.(result)
     return result
   }
 
-  return { id: "ollama", baseUrl: url, complete, stream }
+  return protectProvider({ id: "ollama", baseUrl: url, complete, stream })
 }

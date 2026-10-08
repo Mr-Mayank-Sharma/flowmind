@@ -21,7 +21,9 @@
     "setup": "pnpm install && pnpm db:migrate && pnpm db:seed",
     "postinstall": "pnpm db:generate",
     "clean": "turbo clean && rm -rf node_modules",
-    "test:e2e": "playwright test --config e2e/playwright.config.ts"
+    "test:e2e": "playwright test --config e2e/playwright.config.ts",
+    "test:migrations": "pnpm --filter @flowmind/db test:migrations",
+    "test:integration": "pnpm --filter @flowmind/api test:integration"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.1",

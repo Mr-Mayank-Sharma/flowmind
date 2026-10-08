@@ -1,8 +1,11 @@
 import { z } from "zod"
 import { router, protectedProcedure } from "../middleware/trpc"
 import { logger } from "../infrastructure"
+import { providerRegistry } from "@flowmind/provider-registry"
+import { providerCredentials } from "../services/provider-credentials"
+import { config } from "../lib/config"
 
-const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || "http://localhost:11434"
+const OLLAMA_BASE_URL = config.ollamaBaseUrl
 
 interface OllamaModel {
   name: string
@@ -37,7 +40,12 @@ export const modelsRouter = router({
     try {
       const data = await ollamaFetch<OllamaTagsResponse>("/api/tags")
       return (data.models ?? []).map((m) => ({
+        id: m.name,
         name: m.name,
+        providerId: "ollama",
+        provider: "ollama",
+        local: true,
+        available: true,
         size: m.size,
         modified: m.modified_at,
         digest: m.digest,
@@ -50,29 +58,26 @@ export const modelsRouter = router({
     }
   }),
 
-  getProviders: protectedProcedure.query(async () => {
-    const providers = [
-      { id: "ollama", name: "Ollama", available: false, modelCount: 0 },
-      { id: "openai", name: "OpenAI", available: !!process.env.OPENAI_API_KEY, modelCount: 0 },
-      { id: "anthropic", name: "Anthropic", available: !!process.env.ANTHROPIC_API_KEY, modelCount: 0 },
-      { id: "google", name: "Google", available: !!process.env.GOOGLE_API_KEY, modelCount: 0 },
-      { id: "groq", name: "Groq", available: !!process.env.GROQ_API_KEY, modelCount: 0 },
-      { id: "deepseek", name: "DeepSeek", available: !!process.env.DEEPSEEK_API_KEY, modelCount: 0 },
-      { id: "openrouter", name: "OpenRouter", available: !!process.env.OPENROUTER_API_KEY, modelCount: 0 },
-      { id: "together", name: "Together", available: !!process.env.TOGETHER_API_KEY, modelCount: 0 },
-      { id: "mistral", name: "Mistral", available: !!process.env.MISTRAL_API_KEY, modelCount: 0 },
-    ]
+  getProviders: protectedProcedure.query(async ({ ctx }) => {
+    const status = new Map((await providerCredentials.status(ctx.userId!)).map((row) => [row.providerId, row]))
+    const providers = providerRegistry.getProviders().map((provider) => {
+      const credential = status.get(provider.id)!
+      return {
+        id: provider.id,
+        name: provider.name,
+        available: ["personal", "operator"].includes(credential.source) &&
+          ["text", "media"].includes(credential.executionSupport),
+        modelCount: provider.models.length,
+        ...credential,
+      }
+    })
     try {
       const data = await ollamaFetch<OllamaTagsResponse>("/api/tags")
       const ollama = providers.find((p) => p.id === "ollama")!
-      ollama.available = true
+      ollama.available = (data.models?.length ?? 0) > 0
       ollama.modelCount = data.models?.length ?? 0
     } catch (err) {
-      // Ollama being unreachable is not a fault: the provider is already reported as
-      // unavailable and a chat routed elsewhere is the correct outcome. Swallowing it
-      // silently made "Ollama is down" indistinguishable from "Ollama has no models",
-      // so the reason is recorded at debug level.
-      logger.debug({ err }, "ollama availability probe failed; reporting ollama as unavailable")
+      logger.debug({ error: err instanceof Error ? err.name : "ProbeError" }, "ollama availability probe failed")
     }
     return providers
   }),

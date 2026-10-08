@@ -32,11 +32,13 @@ import { assertPublicHttpUrl, fetchPublic, BlockedUrlError } from "../network-gu
 import { runCodeSandboxed } from "../code-sandbox";
 import { getRunner } from "../runners";
 import type { ExecutionContext, PipelineNode } from "../types";
+import { makeOwnerContext } from "./owner-context";
 
 function makeContext(): ExecutionContext {
   return {
     runId: "test-run",
     pipelineId: "test-pipeline",
+    ownerContext: makeOwnerContext(),
     graph: { nodes: [], edges: [] },
     input: {},
     outputs: new Map(),

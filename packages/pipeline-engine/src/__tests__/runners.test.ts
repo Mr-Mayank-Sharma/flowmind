@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { executeNode, getRunner } from "../runners";
 import type { PipelineNode, ExecutionContext, PipelineGraph, NodeOutput } from "../types";
+import { makeOwnerContext } from "./owner-context";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -10,6 +11,7 @@ function makeContext(overrides: Partial<ExecutionContext> = {}): ExecutionContex
   return {
     runId: "test-run",
     pipelineId: "test-pipeline",
+    ownerContext: makeOwnerContext(),
     graph: { nodes: [], edges: [] },
     input: {},
     outputs: new Map(),
@@ -97,7 +99,7 @@ describe("executeNode", () => {
       text: () => Promise.resolve(JSON.stringify(responseBody)),
     }));
 
-    const node: PipelineNode = { id: "n1", type: "httpRequest", label: "Fetch", position: { x: 0, y: 0 }, config: { url: "https://httpbin.org/get", method: "GET" } };
+    const node: PipelineNode = { id: "n1", type: "httpRequest", label: "Fetch", position: { x: 0, y: 0 }, config: { url: "https://198.51.100.1/fixture", method: "GET" } };
     const ctx = makeContext();
     const result = await executeNode(node, ctx);
     expect((result.output as any).status).toBe(200);
@@ -177,8 +179,8 @@ describe("executeNode", () => {
       expect((result.output as any).summary).toBe("Mock summary result");
     });
 
-    it("returns llm error in output when context.llm.complete() throws", async () => {
-      const mockComplete = vi.fn().mockRejectedValue(new Error("API quota exceeded"));
+    it("fails the node safely when context.llm.complete() throws", async () => {
+      const mockComplete = vi.fn().mockRejectedValue(new Error("API echoed fixture-secret"));
 
       const ctx = makeContext({
         llm: { complete: mockComplete },
@@ -196,11 +198,12 @@ describe("executeNode", () => {
       const result = await executeNode(node, ctx);
 
       expect(mockComplete).toHaveBeenCalledTimes(1);
-      expect((result.output as any).summary).toContain("LLM error");
-      expect((result.output as any).summary).toContain("API quota exceeded");
+      expect(result.error).toBe("The selected inference provider failed");
+      expect(result.output).toEqual({ error: result.error });
+      expect(JSON.stringify(result)).not.toContain("fixture-secret");
     });
 
-    it("falls back to HTTP AGENT_RUNTIME_URL when llm is not in context", async () => {
+    it("fails without an owner-scoped LLM instead of using the runtime HTTP fallback", async () => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
@@ -220,8 +223,9 @@ describe("executeNode", () => {
       const node = ctx.graph.nodes[1]!;
       const result = await executeNode(node, ctx);
 
-      expect(global.fetch).toHaveBeenCalledTimes(1);
-      expect((result.output as any).summary).toBe("HTTP fallback summary");
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(result.error).toBe("The selected inference provider is unavailable or requires unsupported setup");
+      expect(result.output).toEqual({ error: result.error });
     });
   });
 

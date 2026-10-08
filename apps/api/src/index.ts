@@ -1,14 +1,13 @@
 import "dotenv/config";
 import * as Sentry from "@sentry/node";
 import Fastify from "fastify";
-import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import { collectDefaultMetrics, register } from "prom-client";
 import { fastifyTRPCPlugin } from "@trpc/server/adapters/fastify";
 import { appRouter } from "./routers";
 import { createContext } from "./middleware/context";
-import { JWT_SECRET } from "./lib/jwt-secret";
+import { InvalidAuthTokenError, verifyAccessToken } from "@flowmind/auth";
 import { prisma } from "@flowmind/db";
 import { BillingService } from "@flowmind/billing";
 import { getRedisClient, isRedisUp, closeRedis } from "./lib/redis";
@@ -32,35 +31,13 @@ import { getRunEmitter } from "./services/run-emitters";
 import { getCronScheduler } from "./services/cron-scheduler";
 import { startRunRecovery } from "./services/run-recovery";
 import { userGroupRoles } from "./services/group-access";
-import { providerRegistry } from "@flowmind/provider-registry";
-import { decrypt } from "./lib/crypto";
 import { setupChannelWebhooks } from "./services/channel-gateway";
 import { buildLoggerOptions } from "./lib/log-redaction";
 import { genRequestId, registerRequestLogging } from "./plugins/request-logging";
-import { logger } from "./infrastructure";
-
-async function loadProviderCredentialsFromDb(): Promise<void> {
-  const credentials = await prisma.providerCredential.findMany()
-  let loaded = 0
-  let unreadable = 0
-  for (const cred of credentials) {
-    try {
-      providerRegistry.setApiKey(cred.provider, decrypt(cred.encryptedValue))
-      loaded += 1
-    } catch (err) {
-      // A credential we cannot decrypt (e.g. after a key rotation) is skipped, and only
-      // ever reported by provider and id -- never by value, decrypted or encrypted.
-      unreadable += 1
-      logger.warn({ err, provider: cred.provider, credentialId: cred.id }, "provider credential could not be decrypted; provider left unconfigured")
-    }
-  }
-  if (loaded > 0) {
-    logger.info({ loaded }, "provider-registry loaded persisted credentials from DB")
-  }
-  if (unreadable > 0) {
-    logger.error({ loaded, unreadable }, "some provider credentials could not be loaded; those providers will be unavailable")
-  }
-}
+import { registerBrowserSecurity } from "./plugins/browser-security";
+import { registerSamlRoutes } from "./plugins/saml";
+import { registerInternalInference } from "./plugins/internal-inference";
+import { registerInternalTools } from "./plugins/internal-tools";
 
 const SENTRY_DSN = process.env.SENTRY_DSN;
 if (SENTRY_DSN) {
@@ -113,17 +90,7 @@ async function main() {
     } : false,
   });
 
-  await server.register(cors, {
-    origin: (origin: string | undefined, cb: (err: Error | null, allow: boolean) => void) => {
-      const allowed = [process.env.APP_URL, "http://localhost:3000", "http://localhost:4000"].filter(Boolean) as string[]
-      if (!origin || allowed.some((a) => origin.startsWith(a))) {
-        cb(null, true)
-      } else {
-        cb(null, false)
-      }
-    },
-    credentials: true,
-  });
+  await registerBrowserSecurity(server);
 
   server.setErrorHandler((err, _req, reply) => {
     if (SENTRY_DSN) {
@@ -157,6 +124,9 @@ async function main() {
     prefix: "/trpc",
     trpcOptions: { router: appRouter, createContext },
   });
+
+  await registerSamlRoutes(server);
+  await registerInternalInference(server);
 
   server.get<{
     Querystring: { "hub.mode"?: string; "hub.verify_token"?: string; "hub.challenge"?: string };
@@ -236,10 +206,9 @@ async function main() {
 
     let userId: string | null = null
     try {
-      const jwt = await import("jsonwebtoken")
-      const payload = jwt.default.verify(token, JWT_SECRET) as { userId: string }
-      userId = payload.userId
-    } catch {
+      userId = (await verifyAccessToken(token)).user.id
+    } catch (error) {
+      if (!(error instanceof InvalidAuthTokenError)) throw error
       return reply.status(401).send({ error: "Invalid token" })
     }
 
@@ -342,10 +311,9 @@ async function main() {
 
     let userId: string | null = null
     try {
-      const jwt = await import("jsonwebtoken")
-      const payload = jwt.default.verify(token, JWT_SECRET) as { userId: string }
-      userId = payload.userId
-    } catch {
+      userId = (await verifyAccessToken(token)).user.id
+    } catch (error) {
+      if (!(error instanceof InvalidAuthTokenError)) throw error
       return reply.status(401).send({ error: "Invalid token" })
     }
 
@@ -477,30 +445,7 @@ async function main() {
     toolRegistry.register(t);
   }
   server.log.info(`Registered ${toolInfos.length} built-in tools for agent execution`);
-
-  // Internal endpoint for Python agent runtime to execute tools
-  server.post<{ Body: { toolId: string; args: Record<string, unknown> } }>(
-    "/api/internal/execute-tool",
-    async (req, reply) => {
-      if (!requireInternalAuth(req)) return reply.status(401).send({ error: "Unauthorized" });
-      const { toolId, args } = req.body;
-      if (!toolId) return reply.status(400).send({ error: "toolId required" });
-      const tool = toolRegistry.get(toolId);
-      if (!tool) return reply.status(404).send({ error: `Tool '${toolId}' not found` });
-      try {
-        const result = await tool.execute(args, {
-          sessionId: `internal_${Date.now()}`,
-          messageId: `msg_${Date.now()}`,
-          agent: "system",
-          async ask() {},
-          metadata() {},
-        });
-        return reply.send(result);
-      } catch (err: any) {
-        return reply.status(500).send({ error: "Tool execution failed" });
-      }
-    },
-  );
+  await registerInternalTools(server, { token: () => INTERNAL_TOKEN });
 
   await server.register(async (scoped) => {
     scoped.addContentTypeParser("application/json", { parseAs: "buffer", bodyLimit: 65536 }, (_req, body, done) => {
@@ -561,12 +506,6 @@ async function main() {
   });
 
   try {
-    try {
-      await loadProviderCredentialsFromDb()
-    } catch (err) {
-      server.log.error(err, "Failed to load provider credentials from DB")
-    }
-
     await server.listen({ port: PORT, host: HOST });
     server.log.info(`FlowMind API running on http://${HOST}:${PORT}`);
 

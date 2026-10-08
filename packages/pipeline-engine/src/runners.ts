@@ -1,44 +1,32 @@
-import type { PipelineNode, ExecutionContext, NodeRunner, NodeOutput } from "./types"
+import { validateExecutionContext, type PipelineNode, type ExecutionContext, type NodeRunner, type NodeOutput, type LLMProvider } from "./types"
 import { resolveValue, buildExpressionContext } from "./expressions"
 import { kindForNodeType } from "./types"
 import { getDirectPredecessors, getDownstreamNodes } from "./graph"
-import { runAgentLoop, resolveDefaultOllamaModel, type AgentTool, type ProviderFacade, type CompletionRequest, type CompletionResult, type StreamCallbacks, type Message } from "@flowmind/llm-router"
+import { runAgentLoop, InferenceProviderError, safeInferenceFailure, type AgentTool, type ProviderFacade, type CompletionRequest, type CompletionResult, type StreamCallbacks } from "@flowmind/llm-router"
 import { BlockedUrlError, fetchPublic } from "./network-guard"
 import { runCodeSandboxed, sanitizeEnv } from "./code-sandbox"
 import { transform as applyTransform } from "./transform"
-import { configuredFileRoot, resolveWithinRoot, assertWithinRoot } from "./file-root"
 
 import nodemailer from "nodemailer"
-import fs from "node:fs"
-import path from "node:path"
 
-const AGENT_RUNTIME_URL = process.env.AGENT_RUNTIME_URL || "http://localhost:8001"
+interface NodeInferenceTarget { model?: string; provider?: string }
 
-async function llmGenerate(prompt: string, system: string | undefined, model: string, context: ExecutionContext): Promise<string> {
-  if (context.llm) {
-    try {
-      const messages: Array<{ role: string; content: string }> = []
-      if (system) messages.push({ role: "system", content: system })
-      messages.push({ role: "user", content: prompt })
-      const result = await context.llm.complete({ model: model || "tinyllama", messages, maxTokens: 500 })
-      return result.content || "[empty response]"
-    } catch (err) {
-      return `[LLM error: ${err}]`
-    }
-  }
+async function completeInference(llm: LLMProvider | undefined, request: Parameters<LLMProvider["complete"]>[0]) {
+  if (!llm) throw new InferenceProviderError("PROVIDER_UNAVAILABLE")
   try {
-    const res = await fetch(`${AGENT_RUNTIME_URL}/llm/generate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ system_prompt: system ?? "", prompt, model, max_tokens: 500 }),
-      signal: AbortSignal.timeout(30_000),
-    })
-    if (!res.ok) return `[LLM error: ${res.status}]`
-    const data = await res.json()
-    return data.content || "[empty response]"
-  } catch (err) {
-    return `[LLM unavailable: ${err}]`
+    const result = await llm.complete(request)
+    if (!result.content.trim()) throw new InferenceProviderError("EMPTY_RESPONSE")
+    return result
+  } catch (error) {
+    throw safeInferenceFailure(error)
   }
+}
+
+async function llmGenerate(prompt: string, system: string | undefined, target: NodeInferenceTarget, context: ExecutionContext): Promise<string> {
+  const messages: Array<{ role: string; content: string }> = []
+  if (system) messages.push({ role: "system", content: system })
+  messages.push({ role: "user", content: prompt })
+  return (await completeInference(context.llm, { ...target, messages, maxTokens: 500 })).content
 }
 
 function output(node: PipelineNode, result: unknown, durationMs: number, error?: string): NodeOutput {
@@ -91,22 +79,25 @@ const triggerRunners: Record<string, (node: PipelineNode, context: ExecutionCont
   },
 }
 
-function modelFromNode(node: PipelineNode): string {
-  return (node.config.model as string) ?? ""
-}
-
-async function resolveNodeModel(node: PipelineNode): Promise<string> {
-  const configured = modelFromNode(node)
-  if (configured) {
-    const resolved = await resolveDefaultOllamaModel(configured)
-    return resolved || configured
+function inferenceTargetFromNode(node: PipelineNode): NodeInferenceTarget {
+  const target: NodeInferenceTarget = {}
+  for (const field of ["model", "provider"] as const) {
+    const value = node.config[field]
+    if (value === undefined || value === "") continue
+    if (typeof value !== "string" || value.length > (field === "model" ? 256 : 64) || /\p{Cc}/u.test(value)) {
+      throw new InferenceProviderError("INVALID_REQUEST")
+    }
+    if (field === "provider" && !/^[a-z0-9][a-z0-9-]*$/.test(value)) throw new InferenceProviderError("INVALID_REQUEST")
+    const parsed = value.trim()
+    if (!parsed) throw new InferenceProviderError("INVALID_REQUEST")
+    target[field] = parsed
   }
-  return (await resolveDefaultOllamaModel()) || "tinyllama"
+  return target
 }
 
 const aiRunners: Record<string, (node: PipelineNode, context: ExecutionContext) => Promise<unknown>> = {
   async aiAgent(node, context) {
-    const model = await resolveNodeModel(node)
+    const target = inferenceTargetFromNode(node)
     const maxIterations = (node.config.maxIterations as number) ?? 5
     const systemPrompt = (node.config.systemPrompt as string) ?? ""
     const prompt = (node.config.prompt as string) ?? "Execute your task based on the input data."
@@ -115,10 +106,10 @@ const aiRunners: Record<string, (node: PipelineNode, context: ExecutionContext) 
     const resolvedSystem = resolveValue(systemPrompt, exprCtx) as string
     const predecessorData = predecessorsInput(node, context)
     const enrichedPrompt = `Task: ${resolvedPrompt}\n\nInput data: ${JSON.stringify(predecessorData)}`
-    return reactAgentLoop(node, context, enrichedPrompt, resolvedSystem, model, maxIterations)
+    return reactAgentLoop(context, enrichedPrompt, resolvedSystem, target, maxIterations)
   },
   async contentWriter(node, context) {
-    const model = await resolveNodeModel(node)
+    const target = inferenceTargetFromNode(node)
     const predecessorData = predecessorsInput(node, context)
     const exprCtx = buildExpressionContext(context)
     const topic = resolveValue(node.config.topic ?? "general", exprCtx) as string
@@ -126,52 +117,52 @@ const aiRunners: Record<string, (node: PipelineNode, context: ExecutionContext) 
     const response = await llmGenerate(
       `Write a ${tone} article about "${topic}". Format as plain text with paragraphs.`,
       "You are a professional content writer. Write engaging, well-structured content.",
-      model, context,
+      target, context,
     )
     return { topic, tone, input: predecessorData, content: response, json: { content: response, input: predecessorData }, wordCount: response.split(/\s+/).length }
   },
   async dataExtractor(node, context) {
-    const model = await resolveNodeModel(node)
+    const target = inferenceTargetFromNode(node)
     const predecessorData = predecessorsInput(node, context)
     const fields = ((node.config.fields as string) ?? "name,email").split(",").map((f) => f.trim())
     const text = JSON.stringify(predecessorData)
     const response = await llmGenerate(
       `Extract these fields from the text: ${fields.join(", ")}\n\nText: ${text.slice(0, 2000)}\n\nReturn as valid JSON with only those fields.`,
       "You are a data extraction assistant. Return only valid JSON.",
-      model, context,
+      target, context,
     )
     let extracted: Record<string, unknown> = {}
     try { extracted = JSON.parse(response) } catch { extracted = { raw: response } }
     return { fields, input: predecessorData, extracted, json: { extracted, fields } }
   },
   async classifier(node, context) {
-    const model = await resolveNodeModel(node)
+    const target = inferenceTargetFromNode(node)
     const predecessorData = predecessorsInput(node, context)
     const categories = ((node.config.categories as string) ?? "positive,negative,neutral").split(",").map((c: string) => c.trim())
     const text = JSON.stringify(predecessorData)
     const response = await llmGenerate(
       `Classify the following into one of these categories: ${categories.join(", ")}\n\n${text.slice(0, 1500)}\n\nRespond with ONLY the category name.`,
       "You are a text classifier. Respond with a single category name only.",
-      model, context,
+      target, context,
     )
     const category = categories.find((c) => response.toLowerCase().includes(c.toLowerCase())) ?? categories[0]!
     const confidence = response.toLowerCase().includes(category.toLowerCase()) ? 0.85 : 0.6
     return { categories, input: predecessorData, category, confidence, json: { category, confidence } }
   },
   async summarizer(node, context) {
-    const model = await resolveNodeModel(node)
+    const target = inferenceTargetFromNode(node)
     const predecessorData = predecessorsInput(node, context)
     const exprCtx = buildExpressionContext(context)
     const text = resolveValue(node.config.text ?? JSON.stringify(predecessorData), exprCtx) as string
     const response = await llmGenerate(
       `Summarize the following text concisely:\n\n${text.slice(0, 3000)}`,
       "You are a text summarizer. Provide a concise summary capturing the key points.",
-      model, context,
+      target, context,
     )
     return { inputLength: text.length, summary: response, json: { summary: response, originalLength: text.length } }
   },
   async webResearcher(node, context) {
-    const model = await resolveNodeModel(node)
+    const target = inferenceTargetFromNode(node)
     const exprCtx = buildExpressionContext(context)
     const query = resolveValue(node.config.query ?? "", exprCtx) as string
     const predecessorData = predecessorsInput(node, context)
@@ -186,7 +177,7 @@ const aiRunners: Record<string, (node: PipelineNode, context: ExecutionContext) 
     const response = webResults || await llmGenerate(
       `Based on your knowledge, provide information about: ${query}`,
       "You are a research assistant. Provide factual information.",
-      model, context,
+      target, context,
     )
     return { query, input: predecessorData, results: [response], json: { query, resultCount: 1, results: [response] } }
   },
@@ -210,31 +201,18 @@ const aiRunners: Record<string, (node: PipelineNode, context: ExecutionContext) 
     }
   },
   async imageGenerator(node, context) {
+    const target = inferenceTargetFromNode(node)
+    if (target.provider !== undefined && target.provider !== "huggingface-inference") throw new InferenceProviderError("PROVIDER_UNAVAILABLE")
     const exprCtx = buildExpressionContext(context)
     const prompt = resolveValue(node.config.prompt ?? "", exprCtx) as string
     const size = (node.config.size as string) ?? "1024x1024"
-    const hfToken = process.env.HF_TOKEN || ""
-
-    let url = ""
-    if (hfToken) {
-      try {
-        const res = await fetch("https://api-inference.huggingface.co/models/black-forest-labs/FLUX.1-dev", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${hfToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ inputs: prompt }),
-          signal: AbortSignal.timeout(30_000),
-        })
-        if (res.ok) {
-          const blob = await res.blob()
-          url = `data:image/png;base64,${Buffer.from(await blob.bytes()).toString("base64")}`
-        } else {
-          const errText = await res.text().catch(() => "unknown")
-          url = `[HF API error ${res.status}: ${errText.slice(0, 100)}]`
-        }
-      } catch (err) {
-        url = `[Image generation error: ${err}]`
-      }
-    }
+    if (!context.media) throw new InferenceProviderError("PROVIDER_UNAVAILABLE")
+    let url: string
+    try {
+      const image = await context.media.generateImage(prompt, target.model)
+      if (!image.url.startsWith("data:image/")) throw new InferenceProviderError("EMPTY_RESPONSE")
+      url = image.url
+    } catch (error) { throw safeInferenceFailure(error) }
 
     return { prompt, size, url, json: { prompt, size, url: url.startsWith("data:") ? "base64_image" : url } }
   },
@@ -292,23 +270,29 @@ const pipelineAgentTools: AgentTool[] = [
   },
 ]
 
-function wrapLLMAsProvider(llm: { complete(req: { model: string; messages: Array<{ role: string; content: string }>; temperature?: number; maxTokens?: number }): Promise<{ content: string; model: string }> }): ProviderFacade {
+function wrapLLMAsProvider(llm: LLMProvider, target: NodeInferenceTarget): ProviderFacade {
   return {
-    id: "pipeline-adapter",
+    id: target.provider ?? "pipeline-adapter",
     baseUrl: "",
     async complete(req: CompletionRequest): Promise<CompletionResult> {
-      const result = await llm.complete({
-        model: req.model || "tinyllama",
-        messages: req.messages.map((m: Message) => ({ role: m.role, content: typeof m.content === "string" ? m.content : "" })),
+      const result = await completeInference(llm, {
+        ...target,
+        messages: req.messages.map((message) => ({
+          role: message.role,
+          content: typeof message.content === "string" ? message.content : message.content.map((block) => {
+            if (block.type !== "text") throw new InferenceProviderError("INVALID_REQUEST")
+            return block.text
+          }).join(""),
+        })),
         temperature: req.temperature,
         maxTokens: req.maxTokens,
       })
       return {
-        message: { role: "assistant", content: result.content || "[empty response]" },
+        message: { role: "assistant", content: result.content },
         finish_reason: "stop",
         usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
         model: result.model,
-        provider: "pipeline-adapter",
+        provider: result.provider ?? target.provider ?? "pipeline-adapter",
       }
     },
     async stream(req: CompletionRequest, callbacks: StreamCallbacks): Promise<CompletionResult> {
@@ -322,20 +306,17 @@ function wrapLLMAsProvider(llm: { complete(req: { model: string; messages: Array
 }
 
 async function reactAgentLoop(
-  node: PipelineNode,
   context: ExecutionContext,
   initialPrompt: string,
   systemPrompt: string,
-  model: string,
+  target: NodeInferenceTarget,
   maxIterations: number,
 ): Promise<unknown> {
-  if (!context.llm) {
-    return { model, prompt: initialPrompt, system: systemPrompt, response: "[No LLM provider available]", iterations: 0, steps: [] }
-  }
-  const provider = wrapLLMAsProvider(context.llm)
+  if (!context.llm) throw new InferenceProviderError("PROVIDER_UNAVAILABLE")
+  const provider = wrapLLMAsProvider(context.llm, target)
   const result = await runAgentLoop({
     provider,
-    model: model || "tinyllama",
+    model: target.model ?? "",
     systemPrompt,
     userMessage: initialPrompt,
     tools: pipelineAgentTools,
@@ -343,7 +324,8 @@ async function reactAgentLoop(
     maxTokens: 2000,
   })
   return {
-    model,
+    model: target.model,
+    provider: target.provider,
     prompt: initialPrompt,
     system: systemPrompt,
     response: result.response,
@@ -570,48 +552,15 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
     const exprCtx = buildExpressionContext(context)
     const query = resolveValue(node.config.query ?? "", exprCtx) as string
     const file = resolveValue(node.config.file ?? "", exprCtx) as string
-    const configuredRoot = configuredFileRoot()
-
-    // SQLite is permitted only against an explicitly-provided file, and only read-only
-    // unless write access is explicitly enabled by the operator via PIPELINE_DB_ALLOW_WRITE.
-    const writeAllowed = process.env.PIPELINE_DB_ALLOW_WRITE === "true"
-    let dbPath: string
-    try {
-      dbPath = resolveWithinRoot(configuredRoot, file)
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      return { query, file, rows: [], rowCount: 0, error: message, json: { query, rowCount: 0, rows: [], error: message } }
-    }
-
     const trimmed = query.trim()
     if (!trimmed) return { query, file, rows: [], rowCount: 0, error: "sqliteQuery requires a query", json: { query, rowCount: 0, rows: [], error: "no query" } }
-
-    const guardError = writeAllowed ? null : assertSafeReadOnlySql(trimmed)
-    if (guardError) {
-      return { query, file, rows: [], rowCount: 0, error: `${guardError} (writes require PIPELINE_DB_ALLOW_WRITE=true)`, json: { query, rowCount: 0, rows: [], error: guardError } }
-    }
-
-    if (!fs.existsSync(dbPath)) {
-      return { query, file, rows: [], rowCount: 0, error: `SQLite database file does not exist: ${file} (create it via PIPELINE_DB_ALLOW_WRITE=true)`, json: { query, rowCount: 0, rows: [], error: "db file not found" } }
-    }
-
-    try {
-      const { DatabaseSync } = await import("node:sqlite")
-      const db = new DatabaseSync(dbPath, { readOnly: !writeAllowed })
-      try {
-        const stmt = db.prepare(trimmed)
-        const fields = stmt.columns().map((c) => c.name)
-        const rows = stmt.all() as unknown[]
-        return {
-          query, file, rows, rowCount: rows.length, fields,
-          json: { query, rowCount: rows.length, rows },
-        }
-      } finally {
-        db.close()
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      return { query, file, rows: [], rowCount: 0, error: message, json: { query, rowCount: 0, rows: [], error: message } }
+    return {
+      query,
+      file,
+      rows: [],
+      rowCount: 0,
+      error: "sqliteQuery requires an owner-scoped workspace database adapter",
+      json: { query, rowCount: 0, rows: [], error: "workspace database adapter unavailable" },
     }
   },
   async transform(node, context) {
@@ -654,11 +603,19 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
     const action = (node.config.action as string) ?? "read"
     const file = resolveValue(node.config.file ?? "", exprCtx) as string
     const encoding: BufferEncoding = ((node.config.encoding as string) ?? "utf-8") as BufferEncoding
-    const configuredRoot = configuredFileRoot()
+    const workspace = context.pipelineWorkspace
+    if (!workspace) {
+      const error = "fileIo requires an owner-scoped workspace capability"
+      return { action, file, error, json: { action, error } }
+    }
+    if (workspace.ownerId !== context.ownerContext.ownerId) {
+      const error = "fileIo workspace capability does not belong to the authenticated owner"
+      return { action, file, error, json: { action, error } }
+    }
 
-    let targetPath: string
+    let relativePath: string
     try {
-      targetPath = resolveWithinRoot(configuredRoot, file)
+      relativePath = workspace.relativePath(file)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       return { action, file, error: message, json: { action, error: message } }
@@ -666,8 +623,7 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
 
     try {
       if (action === "read") {
-        if (!fs.existsSync(targetPath)) return { action, file, error: `File does not exist: ${file}`, json: { action, error: "file not found" } }
-        const raw = fs.readFileSync(targetPath, encoding)
+        const raw = Buffer.from(await workspace.readFile(relativePath)).toString(encoding)
         const size = Buffer.byteLength(raw, "utf-8")
         let parsed: unknown = raw
         if (typeof raw === "string") {
@@ -686,9 +642,9 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
         } else {
           serialized = JSON.stringify(data)
         }
-        fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-        fs.writeFileSync(targetPath, serialized, encoding)
-        const size = Buffer.byteLength(serialized, "utf-8")
+        const bytes = Buffer.from(serialized, encoding)
+        await workspace.writeFile(relativePath, bytes)
+        const size = bytes.byteLength
         return { action, file, size, written: true, json: { action, file, size, written: true } }
       }
       return { action, file, error: `Unknown fileIo action: ${action}`, json: { action, error: `unknown action: ${action}` } }
@@ -994,10 +950,19 @@ const allRunners: Record<string, (node: PipelineNode, context: ExecutionContext)
   ...integrationRunners,
 }
 
+type Runner = (node: PipelineNode, context: ExecutionContext) => Promise<unknown>
+
+function requireOwnerBoundRunner(runner: Runner): Runner {
+  return async (node, context) => {
+    validateExecutionContext(context)
+    return runner(node, context)
+  }
+}
+
 export function getRunner(nodeType: string): ((node: PipelineNode, context: ExecutionContext) => Promise<unknown>) | undefined {
   if (nodeType.startsWith("skill.")) {
     const skillName = nodeType.slice(6)
-    return async (node, context) => {
+    return requireOwnerBoundRunner(async (node, context) => {
       const skillId = node.config.skillId as string
       if (!skillId) return { error: "No skillId configured for skill node" }
       try {
@@ -1010,13 +975,20 @@ export function getRunner(nodeType: string): ((node: PipelineNode, context: Exec
       } catch (err) {
         return { error: `Skill "${skillName}" failed: ${err instanceof Error ? err.message : String(err)}` }
       }
-    }
+    })
   }
-  return allRunners[nodeType]
+  const runner = allRunners[nodeType]
+  return runner ? requireOwnerBoundRunner(runner) : undefined
 }
 
 export function executeNode(node: PipelineNode, context: ExecutionContext): Promise<NodeOutput> {
   const start = Date.now()
+  try {
+    validateExecutionContext(context)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Pipeline execution requires an authenticated owner-bound context"
+    return Promise.resolve(output(node, { error: message }, Date.now() - start, message))
+  }
   const runner = getRunner(node.type)
   if (!runner) {
     return Promise.resolve(output(node, { error: `No runner for node type: ${node.type}` }, Date.now() - start, `Unknown node type: ${node.type}`))

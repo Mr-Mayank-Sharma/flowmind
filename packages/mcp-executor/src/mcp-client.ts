@@ -1,5 +1,4 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js"
@@ -175,6 +174,10 @@ export class McpConnectionPool {
   }
 
   private async getOrConnect(config: McpServerConfig): Promise<McpLiveConnection> {
+    if (!config.enabled) {
+      await this.disconnect(config.id)
+      throw new Error(`MCP server '${config.name}' is disabled`)
+    }
     const existing = this.clients.get(config.id)
     if (existing) return existing
     await this.connect(config)
@@ -205,11 +208,7 @@ export class McpConnectionPool {
     switch (config.transport) {
       case "stdio": {
         assertCommandAllowed(config.command ?? "")
-        return new StdioClientTransport({
-          command: config.command!,
-          args: config.args ?? [],
-          stderr: "inherit",
-        })
+        throw new Error("MCP stdio transport is unavailable without a verified bounded worker capability")
       }
       case "streamable-http": {
         const url = await assertMcpRemoteUrl(config.baseUrl ?? "")

@@ -1,278 +1,112 @@
 "use client"
 
-import { useState, useEffect, useCallback } from "react"
-import { Check, ChevronDown, Cloud, HardDrive, Key, ExternalLink, Eye, EyeOff, WifiOff, Brain, Bot, Sparkles, Microscope, Wind, Zap } from "lucide-react"
-import { Button, Input } from "@flowmind/ui"
-import { Skeleton } from "@/components/ui/skeleton"
-import { api } from "@/lib/api"
-import { useToast } from "@/hooks/use-toast"
-
-const providerIconMap: Record<string, React.ElementType> = {
-  ollama: Bot,
-  huggingface: Sparkles,
-  openai: Brain,
-  anthropic: Sparkles,
-  google: Microscope,
-  mistral: Wind,
-  groq: Zap,
-}
-
-interface ModelInfo {
-  id: string
-  name: string
-  provider: string
-  available: boolean
-  local: boolean
-  contextLength?: number
-  pricing?: string
-}
+import { useEffect, useRef, useState } from "react"
+import { Check, ChevronDown, Cloud, HardDrive, Key, RefreshCw } from "lucide-react"
+import { useAuth } from "@/hooks/use-auth"
+import { ProviderKeyForm } from "@/components/models/provider-credential-controls"
+import { Button } from "@/components/ui/button"
+import { useProviderModels } from "@/hooks/use-provider-models"
+import { AUTH_CHANGED_EVENT } from "@/lib/api/core"
+import type { ModelSelection } from "@/lib/api/models"
+import { canUseTextProvider, captureProviderAccount, modelSelectionEquals, providerStatusLabel } from "@/lib/provider-models"
 
 interface ModelSelectorProps {
-  selectedModel: string
-  onModelChange: (model: string) => void
+  selectedModel: ModelSelection | null
+  onModelChange: (model: ModelSelection | null) => void
   disabled?: boolean
 }
 
 export function ModelSelector({ selectedModel, onModelChange, disabled }: ModelSelectorProps) {
+  const { user } = useAuth()
+  const ownerId = user?.id
+  const { data, loading, error, refresh } = useProviderModels()
   const [open, setOpen] = useState(false)
-  const [showCredentialInput, setShowCredentialInput] = useState(false)
-  const [credentialKey, setCredentialKey] = useState("")
-  const [credentialProvider, setCredentialProvider] = useState<string | null>(null)
-  const [showKey, setShowKey] = useState(false)
-  const [models, setModels] = useState<ModelInfo[]>([])
-  const [loading, setLoading] = useState(true)
-  const [apiKeys, setApiKeys] = useState<Record<string, string>>({})
-  const { toast } = useToast()
+  const [credentialSelection, setCredentialSelection] = useState<ModelSelection | null>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const close = () => { setOpen(false); setCredentialSelection(null); trigger.current?.focus() }
 
   useEffect(() => {
-    let cancelled = false
-    async function load() {
-      try {
-        const keys = await api.models.getProviderKeys().catch(() => [])
-        const keyMap: Record<string, string> = {}
-        for (const entry of Array.isArray(keys) ? keys : []) {
-          if (entry?.hasKey && entry.providerId) keyMap[entry.providerId] = "configured"
-        }
-        if (!cancelled) setApiKeys(keyMap)
-
-        const [localResult, cloudResult] = await Promise.all([
-          api.models.list().catch(() => []),
-          api.models.listModels().catch(() => []),
-        ])
-
-        const mapped: ModelInfo[] = []
-        for (const item of Array.isArray(localResult) ? localResult : []) {
-          if (item.name) {
-            mapped.push({ id: item.name, name: item.name, provider: "ollama", available: true, local: true })
-          }
-        }
-        for (const model of Array.isArray(cloudResult) ? cloudResult : []) {
-          if (keyMap[model.providerId]) {
-            mapped.push({
-              id: model.id,
-              name: model.name || model.id,
-              provider: model.providerId,
-              available: true,
-              local: false,
-              contextLength: model.context,
-            })
-          }
-        }
-
-        if (!cancelled) setModels(mapped)
-      } finally {
-        if (!cancelled) setLoading(false)
-      }
+    setOpen(false)
+    setCredentialSelection(null)
+    if (!ownerId) return
+    const isOwnerCurrent = captureProviderAccount(ownerId)
+    const clearChangedAccount = () => {
+      if (isOwnerCurrent()) return
+      setOpen(false)
+      setCredentialSelection(null)
     }
-    load()
+    window.addEventListener(AUTH_CHANGED_EVENT, clearChangedAccount)
+    window.addEventListener("storage", clearChangedAccount)
     return () => {
-      cancelled = true
+      window.removeEventListener(AUTH_CHANGED_EVENT, clearChangedAccount)
+      window.removeEventListener("storage", clearChangedAccount)
     }
-  }, [])
+  }, [ownerId])
 
-  useEffect(() => {
-    if (models.length > 0 && !selectedModel && onModelChange) {
-      onModelChange(models[0]!.id)
-    }
-  }, [models, selectedModel, onModelChange])
-
-  const saveKey = async (providerId: string, key: string) => {
-    try {
-      await api.models.setProviderKey(providerId, key)
-      setApiKeys((prev) => ({ ...prev, [providerId]: "configured" }))
-      setCredentialKey("")
-      setCredentialProvider(null)
-      setShowCredentialInput(false)
-      toast({ title: `API key saved for ${providerId}`, variant: "success" })
-    } catch (e: any) {
-      toast({ title: `Failed to save API key: ${e?.message ?? "unknown error"}`, variant: "error" })
-    }
+  const models = [
+    ...(data?.localModels.map(model => ({ modelId: model.id, providerId: model.providerId, name: model.name })) ?? []),
+    ...(data?.registryModels.filter(model => model.providerId !== "ollama").map(model => ({ modelId: model.id, providerId: model.providerId, name: model.name })) ?? []),
+  ]
+  const selected = models.find(model => modelSelectionEquals(model, selectedModel))
+  const credentialProvider = data?.providers.find(provider => provider.id === credentialSelection?.providerId)
+  const select = (model: ModelSelection) => {
+    if (!user || loading || !captureProviderAccount(user.id)()) return
+    const provider = data?.providers.find(item => item.id === model.providerId)
+    if (!provider || !["text", "local"].includes(provider.executionSupport)) return
+    if (!canUseTextProvider(provider)) { setCredentialSelection(model); return }
+    onModelChange({ modelId: model.modelId, providerId: model.providerId })
+    close()
   }
 
-  const needsApiKey = useCallback((providerId: string) => {
-    if (providerId === "ollama" || providerId === "huggingface") return false
-    return !apiKeys[providerId]
-  }, [apiKeys])
-
-  const localModels = models.filter(m => m.local && m.available)
-  const cloudModels = models.filter(m => !m.local)
-
-  const handleSelectModel = useCallback((modelId: string) => {
-    const model = models.find(m => m.id === modelId || m.name === modelId)
-    if (model && !model.local && !apiKeys[model.provider]) {
-      setCredentialProvider(model.provider)
-      setShowCredentialInput(true)
-      return
-    }
-    onModelChange(modelId)
-    setOpen(false)
-  }, [models, apiKeys, onModelChange])
-
-  const selectedModelName = models.find(m => m.id === selectedModel || m.name === selectedModel)?.name || selectedModel
+  const saved = async (isFormCurrent: () => boolean) => {
+    if (!user || !credentialSelection || !isFormCurrent()) return
+    const isOwnerCurrent = captureProviderAccount(user.id)
+    const target = { ...credentialSelection }
+    const updated = await refresh()
+    if (!isFormCurrent() || !isOwnerCurrent() || !updated) return
+    const provider = updated.providers.find(item => item.id === target.providerId)
+    if (!provider || !canUseTextProvider(provider)) return
+    onModelChange(target)
+    close()
+  }
 
   return (
     <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        disabled={disabled}
-        className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium rounded-md bg-accent text-accent-foreground hover:bg-accent/80 transition-colors disabled:opacity-50"
-      >
-        {selectedModelName ? (
-          <>
-            {models.find(m => m.id === selectedModel || m.name === selectedModel)?.local ? (
-              <HardDrive className="h-3 w-3" />
-            ) : (
-              <Cloud className="h-3 w-3" />
-            )}
-            <span className="max-w-[80px] truncate">{selectedModelName}</span>
-          </>
-        ) : (
-          "Select model"
-        )}
+      <button ref={trigger} type="button" aria-label="Choose model" aria-haspopup="dialog" aria-expanded={open} disabled={disabled}
+        onClick={() => { if (open) close(); else { setOpen(true); void refresh() } }}
+        className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium rounded-md bg-accent text-accent-foreground hover:bg-accent/80 disabled:opacity-50">
+        {selectedModel?.providerId === "ollama" || !selectedModel ? <HardDrive className="h-3 w-3" /> : <Cloud className="h-3 w-3" />}
+        <span className="max-w-[130px] truncate">{selected ? `${selected.name} · ${selected.providerId}` : selectedModel ? `${selectedModel.modelId} · ${selectedModel.providerId}` : "Default local model"}</span>
         <ChevronDown className="h-3 w-3" />
       </button>
-
-      {open && !showCredentialInput && (
-        <>
-          <div className="fixed inset-0 z-10" onClick={() => { setOpen(false); setShowCredentialInput(false) }} />
-          <div className="absolute bottom-full right-0 mb-2 z-20 w-64 max-h-80 rounded-lg border border-border bg-surface shadow-lg overflow-hidden">
-            <div className="p-2 border-b border-border">
-              <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider">Select Model</p>
-            </div>
-            <div className="overflow-y-auto max-h-64">
-              {loading ? (
-                <div className="py-3 px-2 space-y-2">
-                  {Array.from({ length: 3 }).map((_, i) => (
-                    <div key={i} className="flex items-center gap-2 px-2 py-1.5">
-                      <Skeleton className="h-3 w-3 rounded shrink-0" />
-                      <Skeleton className="h-3 w-24" />
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <>
-                  {localModels.length > 0 && (
-                    <div className="px-2 py-1">
-                      <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider px-1 py-1">Local Models</p>
-                      {localModels.map((m) => (
-                        <button
-                          key={m.id}
-                          onClick={() => handleSelectModel(m.id)}
-                          className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-xs text-left hover:bg-accent transition-colors"
-                        >
-                          <HardDrive className="h-3 w-3 text-emerald-500 shrink-0" />
-                          <span className="flex-1 truncate">{m.name}</span>
-                          {selectedModel === m.id && <Check className="h-3 w-3 text-primary shrink-0" />}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {cloudModels.length > 0 && (
-                    <div className="px-2 py-1 border-t border-border/50">
-                      <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider px-1 py-1">Cloud Models</p>
-                      {cloudModels.map((m) => {
-                        const ProviderIcon = providerIconMap[m.provider] || Brain
-                        const missingKey = needsApiKey(m.provider)
-                        return (
-                          <button
-                            key={m.id}
-                            onClick={() => handleSelectModel(m.id)}
-                            className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-xs text-left hover:bg-accent transition-colors"
-                          >
-                            <ProviderIcon className="h-3 w-3 text-muted-foreground shrink-0" />
-                            <span className="flex-1 truncate">{m.name}</span>
-                            {missingKey ? (
-                              <Key className="h-3 w-3 text-amber-500 shrink-0" />
-                            ) : (
-                              selectedModel === m.id && <Check className="h-3 w-3 text-primary shrink-0" />
-                            )}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                  {models.length === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-4">No models available</p>
-                  )}
-                </>
-              )}
-            </div>
+      {open && <>
+        <button type="button" aria-label="Close model selector" className="fixed inset-0 z-10 cursor-default" onClick={close} />
+        <div role="dialog" aria-label="Choose inference model" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); close() } }}
+          className="absolute bottom-full right-0 mb-2 z-20 w-80 rounded-lg border border-border bg-surface shadow-lg overflow-hidden">
+          <div className="p-3 border-b border-border flex items-center justify-between"><p className="text-xs font-medium">{credentialProvider ? `Personal key for ${credentialProvider.name}` : "Choose model"}</p>
+            <Button type="button" variant="ghost" size="icon" aria-label="Refresh model choices" disabled={loading} onClick={() => void refresh()} className="h-6 w-6"><RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} /></Button>
           </div>
-        </>
-      )}
-
-      {showCredentialInput && credentialProvider && (
-        <>
-          <div className="fixed inset-0 z-10" onClick={() => { setShowCredentialInput(false); setCredentialProvider(null) }} />
-          <div className="absolute bottom-full right-0 mb-2 z-20 w-72 rounded-lg border border-border bg-surface shadow-lg p-3">
-            <p className="text-xs font-medium mb-2">
-              Configure API Key for {credentialProvider}
-            </p>
-            <p className="text-[10px] text-muted-foreground mb-2">
-              This model requires an API key. Enter it below to enable cloud model access.
-            </p>
-            <div className="flex items-center gap-1 mb-2">
-              <Input
-                placeholder="sk-..."
-                className="h-8 text-xs flex-1"
-                type={showKey ? "text" : "password"}
-                value={credentialKey}
-                onChange={(e) => setCredentialKey(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && credentialKey) {
-                    saveKey(credentialProvider, credentialKey)
-                  }
-                }}
-              />
-              <button
-                onClick={() => setShowKey(!showKey)}
-                className="p-1.5 rounded hover:bg-accent shrink-0"
-              >
-                {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-              </button>
+          {error && <p role="alert" className="p-3 text-xs text-destructive">{error}</p>}
+          {credentialProvider && user ? <div className="p-3"><ProviderKeyForm key={`${user.id}:${credentialProvider.id}`} ownerId={user.id} provider={credentialProvider} onClose={() => setCredentialSelection(null)} onSaved={saved} disabled={loading} /></div> : (
+            <div className="max-h-72 overflow-y-auto p-2">
+              <button type="button" disabled={loading || !data} onClick={() => { onModelChange(null); close() }} className="w-full rounded px-2 py-2 text-xs text-left hover:bg-accent disabled:opacity-50">Default installed local model {selectedModel === null && <Check className="inline h-3 w-3" />}</button>
+              {loading && <p className="px-2 py-3 text-xs text-muted-foreground">Refreshing owner-scoped status...</p>}
+              {models.map(model => {
+                const provider = data?.providers.find(item => item.id === model.providerId)
+                if (!provider) return null
+                const supported = provider.executionSupport === "text" || provider.executionSupport === "local"
+                return <button type="button" key={`${model.providerId}:${model.modelId}`} aria-label={`${model.name} · ${provider.name} · ${providerStatusLabel(provider)}`}
+                  disabled={loading || !supported} onClick={() => select(model)} className="flex items-start gap-2 w-full rounded px-2 py-2 text-xs text-left hover:bg-accent disabled:opacity-50">
+                  {model.providerId === "ollama" ? <HardDrive className="h-3 w-3 mt-0.5 shrink-0" /> : <Cloud className="h-3 w-3 mt-0.5 shrink-0" />}
+                  <span className="flex-1 min-w-0"><span className="block truncate">{model.name} · {provider.name}</span><span className="text-[10px] text-muted-foreground">{providerStatusLabel(provider)}</span></span>
+                  {!canUseTextProvider(provider) && supported ? <Key className="h-3 w-3 mt-0.5 shrink-0" /> : modelSelectionEquals(selectedModel, model) && <Check className="h-3 w-3 mt-0.5 shrink-0" />}
+                </button>
+              })}
+              {data && data.localModels.length === 0 && <p className="px-2 py-2 text-[10px] text-muted-foreground">No installed local models. Choosing a cloud model never happens automatically.</p>}
             </div>
-            <div className="flex items-center gap-1">
-              <Button
-                size="sm"
-                className="h-7 text-xs flex-1"
-                onClick={() => saveKey(credentialProvider, credentialKey)}
-                disabled={!credentialKey}
-              >
-                <Key className="h-3 w-3 mr-1" />
-                Save Key
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-7 text-xs"
-                onClick={() => { setShowCredentialInput(false); setCredentialProvider(null) }}
-              >
-                Cancel
-              </Button>
-            </div>
-          </div>
-        </>
-      )}
+          )}
+        </div>
+      </>}
     </div>
   )
 }

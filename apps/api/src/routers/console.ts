@@ -3,7 +3,7 @@ import crypto from "crypto"
 import { TRPCError } from "@trpc/server"
 import { router, protectedProcedure } from "../middleware/trpc"
 import { BillingService } from "@flowmind/billing"
-import { Tier, OrgRole } from "@flowmind/shared"
+import { emailSchema, Tier, OrgRole } from "@flowmind/shared"
 
 function hashKey(key: string): string {
   return crypto.createHash("sha256").update(key).digest("hex")
@@ -90,7 +90,7 @@ export const consoleRouter = router({
     }),
 
   inviteMember: protectedProcedure
-    .input(z.object({ orgId: z.string(), email: z.string().email(), role: z.nativeEnum(OrgRole) }))
+    .input(z.object({ orgId: z.string(), email: emailSchema, role: z.nativeEnum(OrgRole) }))
     .mutation(async ({ input, ctx }) => {
       const membership = await ctx.prisma.orgMember.findFirst({
         where: { orgId: input.orgId, userId: ctx.userId ?? undefined, role: OrgRole.OWNER },

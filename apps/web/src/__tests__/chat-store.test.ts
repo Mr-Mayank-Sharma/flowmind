@@ -89,4 +89,12 @@ describe("useChatStore.sendMessage SSE handling", () => {
 
     expect(mocks.api.chat.sendMessage).not.toHaveBeenCalled();
   });
+
+  it("sends the explicit provider/model pair while preserving the existing files argument", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(sseResponse('data: {"type":"done","reply":"All good","error":false}\n\n')));
+    await useChatStore.getState().sendMessage("hello", "same-model", [{ name: "fixture.txt", type: "text/plain", size: 4 }], "groq");
+    expect(mocks.api.chat.sendMessage).toHaveBeenCalledWith({
+      sessionId: "s1", content: "hello", model: "same-model", provider: "groq", files: [{ url: "fixture.txt", type: "text/plain" }],
+    });
+  });
 });

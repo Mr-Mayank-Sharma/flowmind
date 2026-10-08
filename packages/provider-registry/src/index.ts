@@ -27,7 +27,30 @@ export interface ProviderInfo {
   website?: string
 }
 
+export type ProviderExecutionSupport = "local" | "text" | "media" | "setup-required" | "unsupported"
+
+const textInferenceProviders = new Set([
+  "openai", "anthropic", "google", "groq", "deepseek", "openrouter", "together",
+  "mistral", "perplexity", "deepinfra", "cerebras", "xai", "cohere", "venice-ai", "alibaba",
+])
+
+export function getProviderExecutionSupport(providerId: string): ProviderExecutionSupport {
+  if (providerId === "ollama") return "local"
+  if (providerId === "huggingface-inference") return "media"
+  if (textInferenceProviders.has(providerId)) return "text"
+  if (["cloudflare", "azure-openai", "aws-bedrock"].includes(providerId)) return "setup-required"
+  return "unsupported"
+}
+
 const builtInProviders: ProviderInfo[] = [
+  {
+    id: "huggingface-inference",
+    name: "Hugging Face Inference",
+    description: "Remote image and audio inference; separate from keyless local transformers",
+    authType: "api_key",
+    website: "https://huggingface.co",
+    models: [],
+  },
   {
     id: "openai",
     name: "OpenAI",
@@ -262,7 +285,6 @@ const builtInProviders: ProviderInfo[] = [
 
 export class ProviderRegistry {
   private providers: Map<string, ProviderInfo> = new Map()
-  private apiKeys: Map<string, string> = new Map()
 
   constructor() {
     for (const p of builtInProviders) {
@@ -291,14 +313,6 @@ export class ProviderRegistry {
       if (model) return model
     }
     return undefined
-  }
-
-  setApiKey(providerId: string, key: string): void {
-    this.apiKeys.set(providerId, key)
-  }
-
-  getApiKey(providerId: string): string | undefined {
-    return this.apiKeys.get(providerId)
   }
 
   registerProvider(provider: ProviderInfo): void {

@@ -4,7 +4,7 @@
   "private": true,
   "main": "./src/index.ts",
   "types": "./src/index.ts",
-  "scripts": { "typecheck": "tsc --noEmit" },
-  "dependencies": { "@flowmind/permission": "workspace:*", "@flowmind/pipeline-engine": "workspace:*", "minimatch": "^9.0.0", "diff": "^5.2.0" },
+  "scripts": { "typecheck": "tsc --noEmit", "test": "vitest run" },
+  "dependencies": { "@flowmind/permission": "workspace:*", "@flowmind/pipeline-engine": "workspace:*", "@flowmind/workspace": "workspace:*", "minimatch": "^9.0.0", "diff": "^5.2.0" },
   "devDependencies": { "typescript": "^5.4.0", "@types/diff": "^5.2.0", "vitest": "^4.1.9" }
 }

@@ -1,12 +1,13 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { PipelineEngine } from "../engine";
 import type { PipelineGraph } from "../types";
+import { makeOwnerContext } from "./owner-context";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const engine = new PipelineEngine();
+const engine = new PipelineEngine({ ownerContext: makeOwnerContext() });
 
 describe("PipelineEngine", () => {
   it("accepts empty inputs (returns success with no outputs)", async () => {

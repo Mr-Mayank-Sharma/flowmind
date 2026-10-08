@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { evaluate, fromConfig, merge, disabled, PermissionDeniedError, PermissionRejectedError, PermissionCorrectedError, type Ruleset } from "../index"
+import { evaluate, fromConfig, merge, disabled, parseRuleset, PermissionDeniedError, PermissionRejectedError, PermissionCorrectedError, type Ruleset } from "../index"
 
 describe("permission evaluate", () => {
   it("returns ask when no rulesets match", () => {
@@ -108,5 +108,17 @@ describe("permission errors", () => {
     const err = new PermissionCorrectedError("use /tmp instead")
     expect(err.feedback).toBe("use /tmp instead")
     expect(err.message).toContain("corrected")
+  })
+})
+
+describe("permission parseRuleset", () => {
+  it("returns trusted rules for valid persisted data", () => {
+    expect(parseRuleset([{ permission: "read", pattern: "docs/**", action: "allow" }])).toEqual([
+      { permission: "read", pattern: "docs/**", action: "allow" },
+    ])
+  })
+
+  it("rejects malformed persisted data", () => {
+    expect(() => parseRuleset([{ permission: "read", pattern: "*", action: "grant" }])).toThrow("invalid action")
   })
 })

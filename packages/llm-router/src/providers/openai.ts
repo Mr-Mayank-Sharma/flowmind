@@ -1,4 +1,6 @@
 import type { ProviderFacade, CompletionRequest, CompletionResult, CompletionChunk, StreamCallbacks, Message, ToolCall, Usage } from "../types"
+import { InferenceProviderError } from "../errors"
+import { parseProviderData, providerEvents, protectProvider, readProviderData } from "./response"
 
 export interface OpenAIConfig {
   apiKey?: string
@@ -118,7 +120,7 @@ export function createOpenAIProvider(config?: OpenAIConfig): ProviderFacade {
   const apiKey = config?.apiKey
   const baseUrl = (config?.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "")
 
-  async function request(body: OpenAIRequest): Promise<Response> {
+  async function request(body: OpenAIRequest, signal?: AbortSignal): Promise<Response> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     }
@@ -127,6 +129,7 @@ export function createOpenAIProvider(config?: OpenAIConfig): ProviderFacade {
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      signal,
     })
   }
 
@@ -145,14 +148,10 @@ export function createOpenAIProvider(config?: OpenAIConfig): ProviderFacade {
     }
     if (req.response_format) oaiReq.response_format = req.response_format
 
-    const res = await request(oaiReq)
-    if (!res.ok) {
-      const text = await res.text()
-      throw new Error(`OpenAI API error ${res.status}: ${text}`)
-    }
-
-    const data = (await res.json()) as OpenAIResponse
-    const choice = data.choices[0]!
+    const res = await request(oaiReq, req.signal)
+    const data = await readProviderData<OpenAIResponse>(res)
+    const choice = data.choices?.[0]
+    if (!choice?.message || !choice.finish_reason) throw new InferenceProviderError("UPSTREAM_ERROR")
     const message: Message = { role: "assistant", content: choice.message.content ?? "" }
     if (choice.message.tool_calls) {
       message.tool_calls = buildToolCalls(choice.message.tool_calls)
@@ -184,102 +183,56 @@ export function createOpenAIProvider(config?: OpenAIConfig): ProviderFacade {
     }
     if (req.response_format) oaiReq.response_format = req.response_format
 
-    const res = await request(oaiReq)
-    if (!res.ok) {
-      const text = await res.text()
-      const err = new Error(`OpenAI API error ${res.status}: ${text}`)
-      callbacks.onError?.(err)
-      throw err
-    }
-
-    const reader = res.body?.getReader()
-    if (!reader) throw new Error("No response body")
-
-    const decoder = new TextDecoder()
-    let buffer = ""
+    const res = await request(oaiReq, req.signal)
     let fullContent = ""
-    const collectedToolCalls: Array<{ index: number; id?: string; type?: string; function?: { name?: string; arguments?: string } }> = []
+    const collectedToolCalls = new Map<number, ToolCall>()
     let finishReason = "stop"
     let finalModel = oaiReq.model
     let finalUsage: Usage | undefined
+    let finished = false
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split("\n")
-        buffer = lines.pop() ?? ""
-
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed || !trimmed.startsWith("data: ")) continue
-          const data = trimmed.slice(6)
-          if (data === "[DONE]") continue
-
-          try {
-            const parsed = JSON.parse(data) as OpenAIStreamChunk
-            finalModel = parsed.model
-
-            for (const choice of parsed.choices) {
-              const delta = choice.delta
-              const chunk: CompletionChunk = { delta: {}, model: parsed.model, provider: "openai" }
-              if (delta.role) chunk.delta.role = delta.role as any
-              if (delta.content) {
-                chunk.delta.content = delta.content
-                fullContent += delta.content
-              }
-              if (delta.tool_calls) {
-                for (const tc of delta.tool_calls) {
-                  collectedToolCalls[tc.index] = {
-                    ...collectedToolCalls[tc.index],
-                    index: tc.index,
-                    id: tc.id ?? collectedToolCalls[tc.index]?.id,
-                    type: tc.type ?? collectedToolCalls[tc.index]?.type,
-                    function: {
-                      name: tc.function?.name ?? collectedToolCalls[tc.index]?.function?.name ?? "",
-                      arguments: tc.function?.arguments ?? collectedToolCalls[tc.index]?.function?.arguments ?? "",
-                    },
-                  }
-                }
-                chunk.delta.tool_calls = delta.tool_calls.map((tc) => ({
-                  id: tc.id ?? "",
-                  type: "function" as const,
-                  function: { name: tc.function?.name ?? "", arguments: tc.function?.arguments ?? "" },
-                }))
-              }
-              if (choice.finish_reason) {
-                finishReason = mapFinishReason(choice.finish_reason)
-                chunk.finish_reason = finishReason
-              }
-              callbacks.onChunk?.(chunk)
-            }
-
-            if (parsed.usage) {
-              finalUsage = {
-                prompt_tokens: parsed.usage.prompt_tokens,
-                completion_tokens: parsed.usage.completion_tokens,
-                total_tokens: parsed.usage.total_tokens,
-              }
-            }
-          } catch {}
+    for await (const event of providerEvents(res, req.signal)) {
+      if (event === "[DONE]") { finished = true; break }
+      const parsed = parseProviderData<OpenAIStreamChunk>(event)
+      if (!Array.isArray(parsed.choices)) throw new InferenceProviderError("UPSTREAM_ERROR")
+      if (parsed.model) finalModel = parsed.model
+      for (const choice of parsed.choices) {
+        if (choice.index !== 0) continue
+        const delta = choice.delta
+        const chunk: CompletionChunk = { delta: {}, model: finalModel, provider: "openai" }
+        if (delta.role) {
+          if (delta.role !== "assistant") throw new InferenceProviderError("UPSTREAM_ERROR")
+          chunk.delta.role = delta.role
         }
+        if (delta.content) { chunk.delta.content = delta.content; fullContent += delta.content }
+        if (delta.tool_calls) {
+          for (const tc of delta.tool_calls) {
+            if (!Number.isInteger(tc.index) || tc.index < 0 || tc.index >= 32) throw new InferenceProviderError("UPSTREAM_ERROR")
+            const existing = collectedToolCalls.get(tc.index)
+            collectedToolCalls.set(tc.index, {
+              id: tc.id ?? existing?.id ?? "", type: "function",
+              function: {
+                name: (existing?.function.name ?? "") + (tc.function?.name ?? ""),
+                arguments: (existing?.function.arguments ?? "") + (tc.function?.arguments ?? ""),
+              },
+            })
+          }
+          chunk.delta.tool_calls = delta.tool_calls.map((tc) => ({
+            id: tc.id ?? "", type: "function",
+            function: { name: tc.function?.name ?? "", arguments: tc.function?.arguments ?? "" },
+          }))
+        }
+        if (choice.finish_reason) {
+          finished = true
+          finishReason = mapFinishReason(choice.finish_reason)
+          chunk.finish_reason = finishReason
+        }
+        callbacks.onChunk?.(chunk)
       }
-    } catch (e) {
-      const err = e instanceof Error ? e : new Error(String(e))
-      callbacks.onError?.(err)
-      throw err
+      if (parsed.usage) finalUsage = parsed.usage
     }
-
-    const toolCalls: ToolCall[] = collectedToolCalls
-      .filter((tc) => tc?.id && tc?.function?.name)
-      .map((tc) => ({
-        id: tc.id!,
-        type: "function" as const,
-        function: { name: tc.function!.name!, arguments: tc.function!.arguments ?? "" },
-      }))
-
+    if (!finished) throw new InferenceProviderError("UPSTREAM_ERROR")
+    const toolCalls = [...collectedToolCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call)
     const resultMessage: Message = { role: "assistant", content: fullContent }
     if (toolCalls.length > 0) resultMessage.tool_calls = toolCalls
 
@@ -291,9 +244,8 @@ export function createOpenAIProvider(config?: OpenAIConfig): ProviderFacade {
       provider: "openai",
     }
 
-    callbacks.onDone?.(result)
     return result
   }
 
-  return { id: "openai", baseUrl, complete, stream }
+  return protectProvider({ id: "openai", baseUrl, complete, stream })
 }

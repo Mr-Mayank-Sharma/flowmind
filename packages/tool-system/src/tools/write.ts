@@ -1,7 +1,8 @@
-import fs from "fs"
-import path from "path"
+import path from "node:path"
+import { WorkspaceError } from "@flowmind/workspace"
 import { createTwoFilesPatch } from "diff"
-import type { ToolDef, ToolInfo, ToolContext, ExecuteResult } from "../types"
+import type { ToolInfo, ToolContext, ExecuteResult } from "../types"
+import { requireToolWorkspace } from "../types"
 
 export const WriteToolInfo: ToolInfo = {
   id: "write",
@@ -11,41 +12,46 @@ export const WriteToolInfo: ToolInfo = {
     parameters: {
       type: "object",
       properties: {
-        filePath: { type: "string", description: "The absolute path to the file to write" },
+        filePath: { type: "string", description: "The owner-workspace-relative path to the file to write" },
         content: { type: "string", description: "The content to write to the file" },
       },
       required: ["filePath", "content"],
     },
     async execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ExecuteResult> {
-      const filePath = args.filePath as string
-      const content = args.content as string
+      const workspace = requireToolWorkspace(ctx)
+      const content = args.content
 
-      if (!filePath || content === undefined) {
+      if (typeof args.filePath !== "string" || !args.filePath || typeof content !== "string") {
         throw new Error("Missing required arguments: filePath, content")
       }
 
-      const resolvedPath = path.resolve(filePath)
-      const exists = fs.existsSync(resolvedPath)
-      const existingContent = exists ? fs.readFileSync(resolvedPath, "utf-8") : ""
+      const filePath = workspace.relativePath(args.filePath)
 
       await ctx.ask({
         permission: "edit",
-        patterns: [path.relative(process.cwd(), resolvedPath)],
+        patterns: [filePath],
         always: ["*"],
-        metadata: { filePath: resolvedPath, exists },
+        metadata: { filePath },
       })
 
-      fs.mkdirSync(path.dirname(resolvedPath), { recursive: true })
-      fs.writeFileSync(resolvedPath, content, "utf-8")
+      let exists = true
+      let existingContent = ""
+      try {
+        existingContent = await workspace.readText(filePath)
+      } catch (error) {
+        if (!(error instanceof WorkspaceError) || error.code !== "NOT_FOUND") throw error
+        exists = false
+      }
+      await workspace.writeFile(filePath, content)
 
       const diff = exists
-        ? createTwoFilesPatch(resolvedPath, resolvedPath, existingContent, content, "", "")
-        : createTwoFilesPatch("/dev/null", resolvedPath, "", content, "", "")
+        ? createTwoFilesPatch(filePath, filePath, existingContent, content, "", "")
+        : createTwoFilesPatch("/dev/null", filePath, "", content, "", "")
 
       return {
-        title: exists ? `Updated ${path.basename(resolvedPath)}` : `Created ${path.basename(resolvedPath)}`,
-        output: exists ? `Updated ${resolvedPath}` : `Created ${resolvedPath} (${Buffer.byteLength(content, "utf-8")} bytes)`,
-        metadata: { diff, filePath: resolvedPath, exists },
+        title: exists ? `Updated ${path.posix.basename(filePath)}` : `Created ${path.posix.basename(filePath)}`,
+        output: exists ? `Updated ${filePath}` : `Created ${filePath} (${Buffer.byteLength(content, "utf-8")} bytes)`,
+        metadata: { diff, filePath, exists },
       }
     },
   }),

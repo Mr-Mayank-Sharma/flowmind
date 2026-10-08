@@ -10,7 +10,8 @@
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src --ext .ts",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
     "@fastify/cors": "^9.0.0",
@@ -33,6 +34,7 @@
     "@flowmind/skill-engine": "workspace:*",
     "@flowmind/snapshot": "workspace:*",
     "@flowmind/tool-system": "workspace:*",
+    "@flowmind/workspace": "workspace:*",
     "@prisma/client": "^5.14.0",
     "@sentry/node": "^10",
     "@trpc/server": "^11.0.0",

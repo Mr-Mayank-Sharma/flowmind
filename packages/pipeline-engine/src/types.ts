@@ -67,7 +67,106 @@ export interface BinaryDataEntry {
 }
 
 export interface LLMProvider {
-  complete(req: { model: string; messages: Array<{ role: string; content: string }>; temperature?: number; maxTokens?: number }): Promise<{ content: string; model: string }>
+  complete(req: { model?: string; provider?: string; messages: Array<{ role: string; content: string }>; temperature?: number; maxTokens?: number }): Promise<{ content: string; model: string; provider?: string }>
+}
+
+export interface MediaProvider {
+  generateImage(prompt: string, model?: string): Promise<{ url: string; format: "png" | "jpeg" | "webp" }>
+  transcribeAudio(audio: Uint8Array): Promise<string>
+}
+
+export interface OwnerBoundReference {
+  readonly ownerId: string
+  readonly id?: string
+}
+
+export interface AuthenticatedOwnerContext {
+  readonly ownerId: string
+  readonly workspace: OwnerBoundReference
+  readonly capability: OwnerBoundReference
+  readonly policy: OwnerBoundReference
+  readonly session: OwnerBoundReference
+}
+
+export interface PipelineWorkspaceCapability {
+  readonly ownerId: string
+  relativePath(input: unknown): string
+  readFile(input: string): Promise<Uint8Array>
+  writeFile(input: string, value: string | Uint8Array): Promise<void>
+  deleteFile(input: string): Promise<void>
+}
+
+export type ExecutionContextErrorCode = "MISSING_OWNER_CONTEXT" | "INVALID_OWNER_CONTEXT" | "OWNER_MISMATCH"
+
+export class ExecutionContextError extends Error {
+  readonly code: ExecutionContextErrorCode
+
+  constructor(code: ExecutionContextErrorCode, message: string) {
+    super(message)
+    this.name = "ExecutionContextError"
+    this.code = code
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null
+}
+
+function requireOwnerId(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.length === 0 || value !== value.trim()) {
+    throw new ExecutionContextError("INVALID_OWNER_CONTEXT", `${field} must be a non-empty authenticated owner id`)
+  }
+  return value
+}
+
+function requireOwnerReference(
+  ownerId: string,
+  value: unknown,
+  referenceName: keyof Omit<AuthenticatedOwnerContext, "ownerId">,
+): OwnerBoundReference {
+  if (!isRecord(value)) {
+    throw new ExecutionContextError(
+      "MISSING_OWNER_CONTEXT",
+      `Execution context requires an owner-bound ${referenceName} reference`,
+    )
+  }
+
+  const referenceOwnerId = requireOwnerId(value.ownerId, `${referenceName}.ownerId`)
+  if (referenceOwnerId !== ownerId) {
+    throw new ExecutionContextError(
+      "OWNER_MISMATCH",
+      `Execution context owner mismatch: ${referenceName} belongs to "${referenceOwnerId}", authenticated owner is "${ownerId}"`,
+    )
+  }
+  return value as unknown as OwnerBoundReference
+}
+
+export function validateAuthenticatedOwnerContext(value: unknown): AuthenticatedOwnerContext {
+  if (!isRecord(value)) {
+    throw new ExecutionContextError(
+      "MISSING_OWNER_CONTEXT",
+      "Pipeline execution requires an authenticated owner-bound context",
+    )
+  }
+
+  const ownerId = requireOwnerId(value.ownerId, "ownerId")
+  return {
+    ownerId,
+    workspace: requireOwnerReference(ownerId, value.workspace, "workspace"),
+    capability: requireOwnerReference(ownerId, value.capability, "capability"),
+    policy: requireOwnerReference(ownerId, value.policy, "policy"),
+    session: requireOwnerReference(ownerId, value.session, "session"),
+  }
+}
+
+export function validateExecutionContext(value: unknown): asserts value is ExecutionContext {
+  if (!isRecord(value)) {
+    throw new ExecutionContextError(
+      "MISSING_OWNER_CONTEXT",
+      "Pipeline execution requires an authenticated owner-bound context",
+    )
+  }
+  validateAuthenticatedOwnerContext(value.ownerContext)
 }
 
 export interface RAGChunk {
@@ -89,6 +188,8 @@ export type ApprovalRequester = (nodeId: string, request: Record<string, unknown
 export interface ExecutionContext {
   runId: string
   pipelineId: string
+  ownerContext: AuthenticatedOwnerContext
+  pipelineWorkspace?: PipelineWorkspaceCapability
   graph: PipelineGraph
   settings?: WorkflowSettings
   input: unknown
@@ -101,6 +202,7 @@ export interface ExecutionContext {
   credentialResolver?: CredentialResolver
   subPipelineRunner?: SubPipelineRunner
   llm?: LLMProvider
+  media?: MediaProvider
   ragSearch?: RAGSearchFn
   requestApproval?: ApprovalRequester
   approvalOverrides?: Record<string, ApprovalDecision>

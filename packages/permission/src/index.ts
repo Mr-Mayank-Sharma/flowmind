@@ -11,6 +11,29 @@ export interface Rule {
 
 export type Ruleset = Rule[]
 
+const ACTIONS = new Set<Action>(["allow", "deny", "ask"])
+
+export function parseRuleset(value: unknown): Ruleset {
+  if (!Array.isArray(value)) throw new Error("Permission rules must be an array")
+
+  return value.map((candidate, index) => {
+    if (!isRecord(candidate)) throw new Error(`Permission rule ${index} must be an object`)
+    const permission = candidate.permission
+    const pattern = candidate.pattern
+    const action = candidate.action
+    if (typeof permission !== "string" || permission.length === 0) {
+      throw new Error(`Permission rule ${index} has an invalid permission`)
+    }
+    if (typeof pattern !== "string" || pattern.length === 0) {
+      throw new Error(`Permission rule ${index} has an invalid pattern`)
+    }
+    if (typeof action !== "string" || !ACTIONS.has(action as Action)) {
+      throw new Error(`Permission rule ${index} has an invalid action`)
+    }
+    return { permission, pattern, action: action as Action }
+  })
+}
+
 export interface Request {
   id: string
   sessionId: string
@@ -121,4 +144,8 @@ function expand(pattern: string): string {
   if (pattern.startsWith("~/")) return process.env.HOME + pattern.slice(1)
   if (pattern === "~") return process.env.HOME ?? "/root"
   return pattern
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }

@@ -1,5 +1,6 @@
 import { prisma } from "./index";
 import bcrypt from "bcryptjs";
+import { emailSchema } from "@flowmind/shared";
 
 const BCRYPT_ROUNDS = 12;
 
@@ -12,16 +13,17 @@ function slugify(input: string): string {
 }
 
 async function bootstrap() {
-  const adminEmail = process.env.ADMIN_EMAIL?.trim();
+  const configuredEmail = process.env.ADMIN_EMAIL?.trim();
   const adminPassword = process.env.ADMIN_PASSWORD;
 
-  if (!adminEmail || !adminPassword) {
+  if (!configuredEmail || !adminPassword) {
     console.log(
       "Bootstrap skipped: set ADMIN_EMAIL and ADMIN_PASSWORD to create an admin user and org."
     );
     return;
   }
 
+  const adminEmail = emailSchema.parse(configuredEmail);
   const existingUser = await prisma.user.findUnique({ where: { email: adminEmail } });
   if (existingUser) {
     console.log(`Bootstrap skipped: user ${adminEmail} already exists.`);

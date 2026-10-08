@@ -4,21 +4,23 @@ import logging
 import os
 import time
 import uuid
+from contextlib import aclosing
 from typing import Any, AsyncGenerator
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
 
 from src.models import StreamChunk
+from src.inference_bridge import InferenceFailure, TrustedInferenceContext, get_service_token, has_service_authorization, safe_inference_failure
 from src.orchestrator import AgentOrchestrator
 from src.providers import registry, OllamaProvider
 from src.webhooks import extract_channel_id, extract_text, extract_user_id, verify_meta_handshake
-
-AGENT_API_KEY = os.environ.get("AGENT_API_KEY", "")
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "info").upper(),
@@ -39,23 +41,45 @@ app.add_middleware(
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    if not AGENT_API_KEY:
-        return await call_next(request)
     # /health and /webhook/* are public: the API is the trusted ingress for
     # webhooks (it validates channel secrets before forwarding), and Meta's
     # verification handshake must be reachable without a bearer token.
     if request.url.path == "/health" or request.url.path.startswith("/webhook/"):
         return await call_next(request)
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer ") or auth[7:] != AGENT_API_KEY:
-        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    if not get_service_token() and request.url.path not in ("/chat/send", "/chat/stream"):
+        return await call_next(request)
+    if not has_service_authorization(request.scope["headers"]):
+        return JSONResponse(status_code=401, content={"detail": {"code": "UNAUTHORIZED", "message": "Service authentication is required."}})
     return await call_next(request)
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError):
+    if request.url.path in ("/chat/send", "/chat/stream"):
+        return JSONResponse(status_code=422, content={"detail": {"code": "INVALID_REQUEST", "message": "The inference request is invalid."}})
+    return await request_validation_exception_handler(request, error)
+
+
 class ChatRequest(BaseModel):
-    session_id: str = Field(max_length=128)
+    model_config = ConfigDict(extra="forbid", strict=True)
+    session_id: str = Field(min_length=1, max_length=128)
     message: str = Field(max_length=10000)
-    user_id: str = Field(max_length=128)
+    user_id: str = Field(min_length=1, max_length=128)
+    provider: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    model: str | None = Field(default=None, min_length=1, max_length=256)
+    tools: list[str] | None = Field(default=None, max_length=32)
+
+    @field_validator("session_id", "user_id", "provider", "model")
+    @classmethod
+    def identifiers(cls, value: str | None) -> str | None:
+        return TrustedInferenceContext.identifiers(value)
+
+    @field_validator("tools")
+    @classmethod
+    def tool_names(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and any(not name or len(name) > 128 or TrustedInferenceContext.identifiers(name) is None for name in value):
+            raise ValueError("Invalid tool name")
+        return value
 
 
 class ChatResponse(BaseModel):
@@ -350,19 +374,31 @@ async def llm_generate(body: GenerateRequest) -> dict:
 
 @app.post("/chat/stream")
 async def chat_stream(body: ChatRequest) -> EventSourceResponse:
-    orchestrator = AgentOrchestrator(user_id=body.user_id)
+    context = TrustedInferenceContext(user_id=body.user_id, provider=body.provider, model=body.model)
+    orchestrator = AgentOrchestrator(user_id=body.user_id, inference_context=context)
 
     async def event_generator() -> Any:
-        async for chunk in orchestrator.stream_response(body.message):
-            yield {"event": chunk.type, "data": chunk.model_dump_json()}
+        async with aclosing(orchestrator.stream_response(body.message)) as stream:
+            async for chunk in stream:
+                yield {"event": chunk.type, "data": chunk.model_dump_json()}
 
     return EventSourceResponse(event_generator())
 
 
 @app.post("/chat/send", response_model=ChatResponse)
 async def chat_send(body: ChatRequest) -> ChatResponse:
-    orchestrator = AgentOrchestrator(user_id=body.user_id)
-    reply = await orchestrator.send_message(body.message)
+    context = TrustedInferenceContext(user_id=body.user_id, provider=body.provider, model=body.model)
+    orchestrator = AgentOrchestrator(user_id=body.user_id, inference_context=context)
+    try:
+        reply = await orchestrator.send_message(body.message)
+        if not reply.strip():
+            raise InferenceFailure("EMPTY_RESPONSE")
+    except Exception as error:
+        safe = safe_inference_failure(error)
+        detail = {"code": safe.code, "message": str(safe)}
+        if safe.status is not None:
+            detail["status"] = safe.status
+        raise HTTPException(status_code=502, detail=detail) from None
     return ChatResponse(session_id=body.session_id, reply=reply)
 
 
@@ -396,11 +432,12 @@ async def webhook_ingest(body: WebhookIngestRequest, request: Request) -> dict:
         orchestrator = AgentOrchestrator(user_id=user_id[:128])
         reply = await orchestrator.send_message(text)
     except Exception as e:
+        safe = safe_inference_failure(e)
         logger.error(
             "webhook_ingest request_id=%s channel=%s status=error duration_ms=%.1f error=%s",
-            request_id, channel, (time.perf_counter() - started) * 1000, str(e),
+            request_id, channel, (time.perf_counter() - started) * 1000, str(safe),
         )
-        raise HTTPException(status_code=500, detail="Agent processing failed") from e
+        raise HTTPException(status_code=500, detail="Agent processing failed") from None
 
     logger.info(
         "webhook_ingest request_id=%s channel=%s status=ok duration_ms=%.1f text_len=%d",

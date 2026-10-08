@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, lazy, Suspense } from "react"
+import { useEffect, useState, lazy, Suspense } from "react"
 import {
   User, Palette, Cpu, HardDrive, Brain, Key, Link, Clock, Bell, Building,
   CreditCard, Shield, AlertTriangle,
@@ -52,6 +52,10 @@ export default function SettingsPage() {
   const [showApiKey, setShowApiKey] = useState<string | null>(null)
   const [memorySearch, setMemorySearch] = useState("")
   const [skillSearch, setSkillSearch] = useState("")
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("tab") === "security") setActiveTab("security")
+  }, [])
 
   const TabIcon = tabs.find(t => t.id === activeTab)?.icon || User
 

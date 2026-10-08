@@ -9,6 +9,7 @@ const fixturePath = fileURLToPath(new URL("./fixtures/demo-mcp-server.mjs", impo
 
 const stdioConfig: McpServerConfig = {
   id: "demo-stdio",
+  ownerId: "owner-a",
   name: "demo-stdio",
   transport: "stdio",
   command: process.execPath,
@@ -29,46 +30,8 @@ describe("McpConnectionPool over stdio", () => {
     await pool.disconnect("demo-stdio")
   })
 
-  it("lists the demo server's tools over a spawned child process", async () => {
-    const tools = await pool.listTools(stdioConfig)
-    const names = tools.map((t) => t.name)
-    expect(names).toContain("echo")
-    expect(names).toContain("getWeather")
-    expect(names).toContain("failTool")
-  })
-
-  it("calls echo and returns the payload", async () => {
-    const result = await pool.callTool(stdioConfig, "echo", { text: "hello agent" })
-    expect(result.success).toBe(true)
-    expect(result.content).toContain("hello agent")
-  })
-
-  it("calls getWeather and returns the stub payload", async () => {
-    const result = await pool.callTool(stdioConfig, "getWeather", { city: "Berlin" })
-    expect(result.success).toBe(true)
-    expect(result.content).toContain("Berlin")
-  })
-
-  it("surfaces a server-side isError result as a failed tool call", async () => {
-    const result = await pool.callTool(stdioConfig, "failTool", {})
-    expect(result.success).toBe(false)
-    expect(result.isError).toBe(true)
-    expect(result.content).toContain("boom")
-  })
-
-  it("throws a descriptive error for unknown tools", async () => {
-    await expect(pool.callTool(stdioConfig, "notARealTool", {})).rejects.toThrow(/Unknown tool/)
-  })
-
-  it("reconnects after disconnect", async () => {
-    await pool.disconnect("demo-stdio")
-    expect(pool.isConnected("demo-stdio")).toBe(false)
-
-    const tools = await pool.listTools(stdioConfig)
-    expect(tools.map((t) => t.name)).toContain("echo")
-
-    const result = await pool.callTool(stdioConfig, "echo", { text: "again" })
-    expect(result.success).toBe(true)
-    expect(result.content).toContain("again")
+  it("fails closed without spawning a host child process", async () => {
+    await expect(pool.listTools(stdioConfig)).rejects.toThrow(/unavailable without a verified bounded worker capability/)
+    expect(pool.listConnections()).toEqual([])
   })
 })

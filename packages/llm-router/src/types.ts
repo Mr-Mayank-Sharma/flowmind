@@ -36,6 +36,7 @@ export interface ToolDefinition {
 }
 
 export interface CompletionRequest {
+  signal?: AbortSignal
   messages: Message[]
   model?: string
   provider?: string

@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto"
+import { WorkspaceError } from "@flowmind/workspace"
 import type { ToolInfo, ToolContext, ExecuteResult } from "../types"
+import { requireToolWorkspace } from "../types"
 
 interface TodoItem {
   content: string
@@ -6,13 +9,48 @@ interface TodoItem {
   priority: "high" | "medium" | "low"
 }
 
-const todos: TodoItem[] = []
+const MAX_TODO_ITEMS = 100
+const MAX_TODO_CONTENT_BYTES = 4_096
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null
+}
+
+function parseTodoItems(value: unknown, source: string): TodoItem[] {
+  if (!Array.isArray(value)) throw new Error(`${source} must be an array`)
+  if (value.length > MAX_TODO_ITEMS) throw new Error(`${source} exceeds the ${MAX_TODO_ITEMS}-item limit`)
+
+  return value.map((item, index) => {
+    if (!isRecord(item)) throw new Error(`${source}[${index}] must be an object`)
+    if (typeof item.content !== "string" || Buffer.byteLength(item.content, "utf8") > MAX_TODO_CONTENT_BYTES) {
+      throw new Error(`${source}[${index}].content must be a string of at most ${MAX_TODO_CONTENT_BYTES} bytes`)
+    }
+    if (item.status !== "pending" && item.status !== "in_progress" && item.status !== "completed" && item.status !== "cancelled") {
+      throw new Error(`${source}[${index}].status is invalid`)
+    }
+    if (item.priority !== "high" && item.priority !== "medium" && item.priority !== "low") {
+      throw new Error(`${source}[${index}].priority is invalid`)
+    }
+    return {
+      content: item.content,
+      status: item.status,
+      priority: item.priority,
+    }
+  })
+}
+
+function todosPath(ctx: ToolContext): ReturnType<NonNullable<ToolContext["workspace"]>["relativePath"]> {
+  const workspace = requireToolWorkspace(ctx)
+  if (!ctx.sessionId) throw new Error("Todo execution requires a session")
+  const sessionKey = createHash("sha256").update(ctx.sessionId, "utf8").digest("hex")
+  return workspace.relativePath(`.flowmind/todos/${sessionKey}.json`)
+}
 
 export const TodoWriteToolInfo: ToolInfo = {
   id: "todowrite",
   init: () => ({
     id: "todowrite",
-    description: "Create and manage task lists for multi-step operations. Tracks progress across the session.",
+    description: "Create and manage owner-bound task lists for multi-step operations. Tracks progress across the session.",
     parameters: {
       type: "object",
       properties: {
@@ -33,20 +71,23 @@ export const TodoWriteToolInfo: ToolInfo = {
       required: ["todos"],
     },
     async execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ExecuteResult> {
-      const inputTodos = args.todos as TodoItem[]
-      if (!inputTodos || !Array.isArray(inputTodos)) {
-        throw new Error("todos must be an array")
+      const workspace = requireToolWorkspace(ctx)
+      const inputTodos = parseTodoItems(args.todos, "todos")
+      const filePath = todosPath(ctx)
+
+      try {
+        await workspace.writeFile(filePath, JSON.stringify(inputTodos))
+      } catch (error) {
+        if (error instanceof WorkspaceError) throw error
+        throw new Error("Todo state could not be stored")
       }
 
-      todos.length = 0
-      todos.push(...inputTodos)
-
-      const active = todos.filter((t) => t.status === "in_progress")
-      const pending = todos.filter((t) => t.status === "pending")
-      const done = todos.filter((t) => t.status === "completed" || t.status === "cancelled")
+      const active = inputTodos.filter((t) => t.status === "in_progress")
+      const pending = inputTodos.filter((t) => t.status === "pending")
+      const done = inputTodos.filter((t) => t.status === "completed" || t.status === "cancelled")
 
       const output = [
-        `## Tasks (${todos.length} total)`,
+        `## Tasks (${inputTodos.length} total)`,
         "",
         ...(active.length ? [`### In Progress (${active.length})`, ...active.map((t) => `- ${t.content} [${t.priority}]`), ""] : []),
         ...(pending.length ? [`### Pending (${pending.length})`, ...pending.map((t) => `- ${t.content} [${t.priority}]`), ""] : []),
@@ -54,9 +95,9 @@ export const TodoWriteToolInfo: ToolInfo = {
       ].filter(Boolean).join("\n")
 
       return {
-        title: `Updated ${todos.length} tasks`,
+        title: `Updated ${inputTodos.length} tasks`,
         output,
-        metadata: { total: todos.length, active: active.length, pending: pending.length, done: done.length },
+        metadata: { total: inputTodos.length, active: active.length, pending: pending.length, done: done.length },
       }
     },
   }),

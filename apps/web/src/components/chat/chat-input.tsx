@@ -5,13 +5,32 @@ import { Send, Terminal, Square } from "lucide-react";
 import { Button } from "@flowmind/ui";
 import { useChatStore } from "@/hooks/chat-store";
 import { ModelSelector } from "./model-selector";
+import { useAuth } from "@/hooks/use-auth";
+import { AUTH_CHANGED_EVENT } from "@/lib/api/core";
+import type { ModelSelection } from "@/lib/api/models";
+import { captureProviderAccount } from "@/lib/provider-models";
 
 export function ChatInput() {
   const [input, setInput] = useState("");
-  const [model, setModel] = useState("");
+  const [model, setModel] = useState<ModelSelection | null>(null);
+  const { user } = useAuth();
+  const ownerId = user?.id;
   const [showTools, setShowTools] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { currentSessionId, sendMessage, isStreaming, stopStreaming } = useChatStore();
+
+  useEffect(() => {
+    setModel(null);
+    if (!ownerId) return;
+    const isOwnerCurrent = captureProviderAccount(ownerId);
+    const clearChangedAccount = () => { if (!isOwnerCurrent()) setModel(null); };
+    window.addEventListener(AUTH_CHANGED_EVENT, clearChangedAccount);
+    window.addEventListener("storage", clearChangedAccount);
+    return () => {
+      window.removeEventListener(AUTH_CHANGED_EVENT, clearChangedAccount);
+      window.removeEventListener("storage", clearChangedAccount);
+    };
+  }, [ownerId]);
 
   const adjustHeight = useCallback(() => {
     const ta = textareaRef.current;
@@ -27,10 +46,10 @@ export function ChatInput() {
 
   const handleSend = useCallback(() => {
     const trimmed = input.trim();
-    if (!trimmed || !currentSessionId || isStreaming) return;
-    sendMessage(trimmed, model || undefined);
+    if (!trimmed || !currentSessionId || isStreaming || !user || !captureProviderAccount(user.id)()) return;
+    sendMessage(trimmed, model?.modelId, undefined, model?.providerId);
     setInput("");
-  }, [input, currentSessionId, isStreaming, sendMessage, model]);
+  }, [input, currentSessionId, isStreaming, sendMessage, model, user]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {

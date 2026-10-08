@@ -12,6 +12,7 @@
     "@flowmind/db": "workspace:*",
     "@flowmind/pipeline-engine": "workspace:*",
     "@flowmind/shared": "workspace:*",
+    "@flowmind/workspace": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "nodemailer": "^9.0.3",
     "pg": "^8.11.0",

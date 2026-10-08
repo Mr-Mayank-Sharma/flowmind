@@ -3,6 +3,7 @@ import { SMTPServer } from "smtp-server"
 import net from "node:net"
 import { executeNode } from "../runners"
 import type { PipelineNode, ExecutionContext } from "../types"
+import { makeOwnerContext } from "./owner-context"
 
 interface CapturedMessage {
   to: string
@@ -14,6 +15,7 @@ function makeContext(): ExecutionContext {
   return {
     runId: "test-run",
     pipelineId: "test-pipeline",
+    ownerContext: makeOwnerContext(),
     graph: { nodes: [], edges: [] },
     input: {},
     outputs: new Map(),

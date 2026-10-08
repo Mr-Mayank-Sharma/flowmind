@@ -1,4 +1,6 @@
-import type { ProviderFacade, CompletionRequest, CompletionResult, CompletionChunk, StreamCallbacks, Message, ToolCall, Usage, ContentBlock } from "../types"
+import type { ProviderFacade, CompletionRequest, CompletionResult, StreamCallbacks, Message, ToolCall, Usage } from "../types"
+import { InferenceProviderError } from "../errors"
+import { parseProviderData, providerEvents, protectProvider, readProviderData } from "./response"
 
 interface AnthropicRequest {
   model: string
@@ -29,11 +31,12 @@ interface AnthropicResponse {
 
 interface AnthropicStreamEvent {
   type: string
-  delta?: { text?: string; stop_reason?: string; type?: string }
-  content_block?: { type: string; id?: string; name?: string; input?: Record<string, unknown> }
+  index?: number
+  delta?: { text?: string; stop_reason?: string; type?: string; partial_json?: string }
+  content_block?: { type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }
   content_block_delta?: { type: string; text?: string; partial_json?: string }
-  message?: { id: string; model: string }
-  usage?: { input_tokens: number; output_tokens: number }
+  message?: { id: string; model: string; usage?: { input_tokens?: number; output_tokens?: number } }
+  usage?: { input_tokens?: number; output_tokens?: number }
 }
 
 function convertMessages(messages: Message[]): { msgs: AnthropicRequest["messages"]; system: string | undefined } {
@@ -67,7 +70,7 @@ function convertMessages(messages: Message[]): { msgs: AnthropicRequest["message
     if (typeof m.content === "string") {
       msgs.push({ role: m.role, content: m.content })
     } else {
-      msgs.push({ role: m.role, content: m.content as any })
+      msgs.push({ role: m.role, content: m.content as unknown as Array<Record<string, unknown>> })
     }
   }
 
@@ -124,14 +127,11 @@ export function createAnthropicProvider(apiKey?: string): ProviderFacade {
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify(anthropicReq),
+      signal: req.signal,
     })
 
-    if (!res.ok) {
-      const text = await res.text()
-      throw new Error(`Anthropic API error ${res.status}: ${text}`)
-    }
-
-    const data = (await res.json()) as AnthropicResponse
+    const data = await readProviderData<AnthropicResponse>(res)
+    if (!Array.isArray(data.content) || !data.stop_reason) throw new InferenceProviderError("UPSTREAM_ERROR")
     const textParts: string[] = []
     let toolCalls: ToolCall[] | undefined
 
@@ -182,106 +182,57 @@ export function createAnthropicProvider(apiKey?: string): ProviderFacade {
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify(anthropicReq),
+      signal: req.signal,
     })
 
-    if (!res.ok) {
-      const text = await res.text()
-      const err = new Error(`Anthropic API error ${res.status}: ${text}`)
-      callbacks.onError?.(err)
-      throw err
-    }
-
-    const reader = res.body?.getReader()
-    if (!reader) throw new Error("No response body")
-
-    const decoder = new TextDecoder()
-    let buffer = ""
     let fullContent = ""
-    const collectedToolCalls: Array<{ id?: string; name?: string; input?: string }> = []
+    const collectedToolCalls = new Map<number, { id: string; name: string; input: string }>()
     let finishReason = "stop"
     let finalModel = anthropicReq.model
-    let finalUsage: Usage | undefined
+    const usage: Usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+    let finished = false
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split("\n")
-        buffer = lines.pop() ?? ""
-
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed || !trimmed.startsWith("event:") || trimmed.startsWith("event: ping")) continue
-          if (!trimmed.startsWith("data: ")) {
-            if (!trimmed.startsWith("event:")) continue
-            const nextLineIdx = lines.indexOf(line) + 1
-            if (nextLineIdx < lines.length) {
-              const dataLine = lines[nextLineIdx]?.trim()
-              if (!dataLine?.startsWith("data: ")) continue
-              const data = dataLine.slice(6)
-              try {
-                const event = JSON.parse(data) as AnthropicStreamEvent
-                processEvent(event)
-              } catch {}
-            }
-            continue
-          }
-
-          const data = trimmed.slice(6)
-          try {
-            const event = JSON.parse(data) as AnthropicStreamEvent
-            processEvent(event)
-          } catch {}
-        }
-      }
-    } catch (e) {
-      const err = e instanceof Error ? e : new Error(String(e))
-      callbacks.onError?.(err)
-      throw err
-    }
-
-    function processEvent(event: AnthropicStreamEvent) {
+    for await (const data of providerEvents(res, req.signal)) {
+      const event = parseProviderData<AnthropicStreamEvent>(data)
       if (event.message?.model) finalModel = event.message.model
-      if (event.usage) {
-        finalUsage = { prompt_tokens: event.usage.input_tokens, completion_tokens: event.usage.output_tokens, total_tokens: event.usage.input_tokens + event.usage.output_tokens }
+      const counts = event.usage ?? event.message?.usage
+      if (counts) {
+        usage.prompt_tokens = counts.input_tokens ?? usage.prompt_tokens
+        usage.completion_tokens = counts.output_tokens ?? usage.completion_tokens
+        usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
       }
-
       if (event.type === "content_block_start" && event.content_block?.type === "tool_use") {
-        const cb = event.content_block
-        collectedToolCalls.push({ id: cb.id, name: cb.name, input: "" })
+        const block = event.content_block
+        if (!Number.isInteger(event.index) || event.index! < 0 || event.index! >= 32 || !block.id || !block.name) {
+          throw new InferenceProviderError("UPSTREAM_ERROR")
+        }
+        collectedToolCalls.set(event.index!, { id: block.id, name: block.name, input: "" })
       }
-
+      if (event.type === "content_block_start" && event.content_block?.type === "text" && event.content_block.text) {
+        fullContent += event.content_block.text
+        callbacks.onChunk?.({ delta: { content: event.content_block.text }, model: finalModel, provider: "anthropic" })
+      }
       if (event.type === "content_block_delta") {
-        const delta = event.content_block_delta
+        const delta = event.delta ?? event.content_block_delta
         if (delta?.type === "text_delta" && delta.text) {
           fullContent += delta.text
           callbacks.onChunk?.({ delta: { content: delta.text }, model: finalModel, provider: "anthropic" })
         }
-        if (delta?.type === "input_json_delta" && delta.partial_json && collectedToolCalls.length > 0) {
-          const last = collectedToolCalls[collectedToolCalls.length - 1]!
-          last.input = (last.input ?? "") + delta.partial_json
+        if (delta?.type === "input_json_delta" && delta.partial_json) {
+          const call = collectedToolCalls.get(event.index ?? -1)
+          if (!call) throw new InferenceProviderError("UPSTREAM_ERROR")
+          call.input += delta.partial_json
         }
       }
-
-      if (event.type === "message_delta" && event.delta) {
-        if (event.delta.stop_reason) {
-          finishReason = mapStopReason(event.delta.stop_reason)
-        }
+      if (event.type === "message_delta" && event.delta?.stop_reason) {
+        finishReason = mapStopReason(event.delta.stop_reason)
       }
-
-      if (event.type === "message_stop" || event.type === "message_complete") {
-        // done — will be handled after the reader loop
-      }
+      if (event.type === "message_stop" || event.type === "message_complete") { finished = true; break }
     }
-
-    const toolCalls: ToolCall[] = collectedToolCalls
-      .filter((tc) => tc.id && tc.name)
-      .map((tc) => ({
-        id: tc.id!,
-        type: "function" as const,
-        function: { name: tc.name!, arguments: tc.input ?? "{}" },
+    if (!finished) throw new InferenceProviderError("UPSTREAM_ERROR")
+    const toolCalls: ToolCall[] = [...collectedToolCalls.values()].map((tc) => ({
+        id: tc.id, type: "function",
+        function: { name: tc.name, arguments: tc.input || "{}" },
       }))
 
     const resultMessage: Message = { role: "assistant", content: fullContent }
@@ -290,14 +241,13 @@ export function createAnthropicProvider(apiKey?: string): ProviderFacade {
     const result: CompletionResult = {
       message: resultMessage,
       finish_reason: finishReason,
-      usage: finalUsage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      usage,
       model: finalModel,
       provider: "anthropic",
     }
 
-    callbacks.onDone?.(result)
     return result
   }
 
-  return { id: "anthropic", baseUrl, complete, stream }
+  return protectProvider({ id: "anthropic", baseUrl, complete, stream })
 }

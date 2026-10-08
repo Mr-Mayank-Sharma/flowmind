@@ -16,6 +16,10 @@ if (existingEnvPaths.length > 0) {
   logger.info({ paths: existingEnvPaths }, "loaded env files")
 }
 
+export const operatorInferenceFallbackSchema = z.enum(["true", "false"])
+  .default("false")
+  .transform((value) => value === "true")
+
 const rawEnv = {
   ollamaBaseUrl: process.env.OLLAMA_BASE_URL || process.env.OLLAMA_URL || "http://localhost:11434",
   openaiKey: process.env.OPENAI_API_KEY || process.env.OPENAI_KEY,
@@ -34,6 +38,8 @@ const rawEnv = {
   cloudflareKey: process.env.CLOUDFLARE_API_KEY || process.env.CLOUDFLARE_KEY,
   veniceAIKey: process.env.VENICE_AI_KEY,
   alibabaKey: process.env.ALIBABA_API_KEY || process.env.ALIBABA_KEY,
+  huggingfaceKey: process.env.HF_TOKEN,
+  allowOperatorInferenceFallback: process.env.ALLOW_OPERATOR_INFERENCE_FALLBACK,
   internalApiKey: process.env.AGENT_API_KEY || process.env.INTERNAL_API_KEY || process.env.INTERNAL_API_TOKEN,
   databaseUrl: process.env.DATABASE_URL,
   jwtSecret: process.env.JWT_SECRET,
@@ -64,6 +70,8 @@ const configSchema = z.object({
   cloudflareKey: z.string().optional(),
   veniceAIKey: z.string().optional(),
   alibabaKey: z.string().optional(),
+  huggingfaceKey: z.string().optional(),
+  allowOperatorInferenceFallback: operatorInferenceFallbackSchema,
   internalApiKey: z.string().optional(),
   databaseUrl: z.string().optional(),
   jwtSecret: z.string().optional(),

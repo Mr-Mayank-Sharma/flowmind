@@ -40,7 +40,7 @@ describe("LLMEngine.streamAsync", () => {
 
     const chunks: CompletionChunk[] = []
     let result: CompletionResult | undefined
-    for await (const chunk of engine.streamAsync({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] })) {
+    for await (const chunk of engine.streamAsync({ provider: "openai", model: "gpt-4o", messages: [{ role: "user", content: "hi" }] })) {
       chunks.push(chunk)
     }
 
@@ -62,7 +62,7 @@ describe("LLMEngine.streamAsync", () => {
     engine.register("openai", provider)
 
     await expect(async () => {
-      for await (const _chunk of engine.streamAsync({ model: "gpt-4o", messages: [] })) {
+      for await (const _chunk of engine.streamAsync({ provider: "openai", model: "gpt-4o", messages: [] })) {
         // no-op
       }
     }).rejects.toThrow("stream exploded")
@@ -79,7 +79,7 @@ describe("LLMEngine.streamAsync", () => {
     engine.register("openai", provider)
 
     await expect(async () => {
-      for await (const _chunk of engine.streamAsync({ model: "gpt-4o", messages: [] })) {
+      for await (const _chunk of engine.streamAsync({ provider: "openai", model: "gpt-4o", messages: [] })) {
         // no-op
       }
     }).rejects.toThrow("upstream 502")
@@ -87,40 +87,40 @@ describe("LLMEngine.streamAsync", () => {
 })
 
 describe("LLMEngine.resolveProvider", () => {
-  it("routes gpt-* models to openai", () => {
+  it("routes an explicit openai target", () => {
     const engine = new LLMEngine({})
     engine.register("openai", makeProvider("openai"))
     engine.register("ollama", makeProvider("ollama"))
 
-    const result = engine.complete({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] })
+    const result = engine.complete({ provider: "openai", model: "gpt-4o", messages: [{ role: "user", content: "hi" }] })
     return result.then((r) => expect(r.provider).toBe("openai"))
   })
 
-  it("routes claude-* models to anthropic", () => {
+  it("routes an explicit anthropic target", () => {
     const engine = new LLMEngine({})
     engine.register("openai", makeProvider("openai"))
     engine.register("anthropic", makeProvider("anthropic"))
 
-    const result = engine.complete({ model: "claude-3-5-sonnet", messages: [{ role: "user", content: "hi" }] })
+    const result = engine.complete({ provider: "anthropic", model: "claude-3-5-sonnet", messages: [{ role: "user", content: "hi" }] })
     return result.then((r) => expect(r.provider).toBe("anthropic"))
   })
 
-  it("routes llama/qwen/mistral models to ollama", () => {
+  it("routes an explicit ollama target", () => {
     const engine = new LLMEngine({})
     engine.register("openai", makeProvider("openai"))
     engine.register("ollama", makeProvider("ollama"))
 
-    const result = engine.complete({ model: "llama3.2", messages: [{ role: "user", content: "hi" }] })
+    const result = engine.complete({ provider: "ollama", model: "llama3.2", messages: [{ role: "user", content: "hi" }] })
     return result.then((r) => expect(r.provider).toBe("ollama"))
   })
 
-  it("falls back to the first provider for unknown model names", () => {
+  it("rejects bare models instead of falling back to the first provider", async () => {
     const engine = new LLMEngine({})
     engine.register("openai", makeProvider("openai"))
     engine.register("ollama", makeProvider("ollama"))
 
-    const result = engine.complete({ model: "mystery-model", messages: [{ role: "user", content: "hi" }] })
-    return result.then((r) => expect(r.provider).toBe("openai"))
+    await expect(engine.complete({ model: "mystery-model", messages: [{ role: "user", content: "hi" }] }))
+      .rejects.toMatchObject({ code: "PROVIDER_REQUIRED" })
   })
 
   it("prefers an explicit provider over model-based routing", () => {
@@ -137,8 +137,38 @@ describe("LLMEngine.resolveProvider", () => {
     // Awaited explicitly: Vitest currently auto-settles an un-awaited `rejects` at the end
     // of the test, but warns that it will fail outright in the next major. The assertion
     // was not actually gating the test body, only the teardown.
-    await expect(engine.complete({ model: "gpt-4o", messages: [] })).rejects.toThrow(
-      "No LLM providers configured",
-    )
+    await expect(engine.complete({ provider: "openai", model: "gpt-4o", messages: [] }))
+      .rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" })
+  })
+
+  it("rejects a missing explicit provider without dispatching another one", async () => {
+    const provider = makeProvider("openai")
+    const complete = vi.spyOn(provider, "complete")
+    const engine = new LLMEngine()
+    engine.register("openai", provider)
+    await expect(engine.complete({ provider: "anthropic", model: "claude-3-5-sonnet", messages: [] }))
+      .rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" })
+    expect(complete).not.toHaveBeenCalled()
+  })
+
+  it("reports the registered alias identity in complete, chunks and done", async () => {
+    const engine = new LLMEngine()
+    engine.register("groq", makeProvider("openai"))
+    const request = { provider: "groq", model: "custom-model", messages: [] }
+    expect((await engine.complete(request)).provider).toBe("groq")
+    const onChunk = vi.fn()
+    const onDone = vi.fn()
+    expect((await engine.stream(request, { onChunk, onDone })).provider).toBe("groq")
+    expect(onChunk.mock.calls.every(([chunk]) => chunk.provider === "groq")).toBe(true)
+    expect(onDone).toHaveBeenCalledWith(expect.objectContaining({ provider: "groq" }))
+    expect(engine.getProvider("groq")?.id).toBe("groq")
+  })
+
+  it("clears a removed configured key without mutating the caller config", () => {
+    const config = { openaiKey: "original-key" }
+    const engine = new LLMEngine(config)
+    engine.updateConfig({ openaiKey: undefined })
+    expect(engine.getProvider("openai")).toBeUndefined()
+    expect(config.openaiKey).toBe("original-key")
   })
 })

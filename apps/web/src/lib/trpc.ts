@@ -1,12 +1,12 @@
-import { createTRPCClient, httpBatchLink, type TRPCClient } from "@trpc/client";
+import { createTRPCClient, httpLink, type TRPCClient } from "@trpc/client";
 import type { AppRouter } from "@flowmind/api";
-import { API_URL, getToken } from "@/lib/api";
+import { API_URL, authenticatedFetch } from "@/lib/api/core";
 
 export const trpc = createTRPCClient<AppRouter>({
   links: [
-    httpBatchLink({
+    httpLink({
       url: `${API_URL}/trpc`,
-      headers: () => ({ Authorization: `Bearer ${getToken()}` }),
+      fetch: authenticatedFetch,
     }),
   ],
 }) as TRPCClient<AppRouter>;

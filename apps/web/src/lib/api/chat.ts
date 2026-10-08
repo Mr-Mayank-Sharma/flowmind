@@ -1,7 +1,7 @@
 import { tRPCQuery, tRPCMutation } from "./core"
 
 export const chatApi = {
-  sendMessage: (input: { sessionId: string; content: string; files?: { url: string; type: string }[]; model?: string; tools?: string[] }) =>
+  sendMessage: (input: { sessionId: string; content: string; files?: { url: string; type: string }[]; model?: string; provider?: string; tools?: string[] }) =>
     tRPCMutation<{ message: any; streamUrl: string }>("chat.sendMessage", input),
   createSession: (input?: { title?: string }) =>
     tRPCMutation<{ id: string; title: string }>("chat.createSession", input ?? {}),

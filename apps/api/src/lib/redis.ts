@@ -76,6 +76,18 @@ export interface KeyValueStore {
   incr(key: string, ttlMs?: number): Promise<number>;
 }
 
+export class RedisUnavailableError extends Error {
+  constructor() {
+    super("Redis is unavailable");
+    this.name = "RedisUnavailableError";
+  }
+}
+
+export interface DurableApprovalStore {
+  put(key: string, value: string, ttlMs: number): Promise<void>;
+  consume(key: string): Promise<string | null>;
+}
+
 interface MemoryEntry {
   value: string;
   expiresAt: number;
@@ -181,9 +193,44 @@ class RedisBackedKeyValueStore implements KeyValueStore {
   }
 }
 
+class RedisOnlyApprovalStore implements DurableApprovalStore {
+  async put(key: string, value: string, ttlMs: number): Promise<void> {
+    try {
+      const redis = getRedisClient();
+      await ensureConnected(redis);
+      await redis.set(key, value, "PX", ttlMs);
+    } catch {
+      dropRedisClient();
+      throw new RedisUnavailableError();
+    }
+  }
+
+  async consume(key: string): Promise<string | null> {
+    try {
+      const redis = getRedisClient();
+      await ensureConnected(redis);
+      const value = await redis.eval(
+        "local value = redis.call('GET', KEYS[1]); if value then redis.call('DEL', KEYS[1]); end; return value",
+        1,
+        key,
+      );
+      return typeof value === "string" ? value : null;
+    } catch {
+      dropRedisClient();
+      throw new RedisUnavailableError();
+    }
+  }
+}
+
 let stateStore: KeyValueStore | null = null;
+let approvalStore: DurableApprovalStore | null = null;
 
 export function getStateStore(): KeyValueStore {
   if (!stateStore) stateStore = new RedisBackedKeyValueStore();
   return stateStore;
+}
+
+export function getDurableApprovalStore(): DurableApprovalStore {
+  if (!approvalStore) approvalStore = new RedisOnlyApprovalStore();
+  return approvalStore;
 }

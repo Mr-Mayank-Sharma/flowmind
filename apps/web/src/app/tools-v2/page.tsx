@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect } from "react"
+import Link from "next/link"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -62,6 +63,7 @@ export default function ToolsV2Page() {
   const [toolResult, setToolResult] = useState<string | null>(null)
 
   const [permissionRules, setPermissionRules] = useState<any[]>([])
+  const [permissionVersion, setPermissionVersion] = useState<number | null>(null)
   const [newPermRule, setNewPermRule] = useState({ permission: "", pattern: "*", action: "ask" })
 
   const [lspFile, setLspFile] = useState("")
@@ -80,8 +82,6 @@ export default function ToolsV2Page() {
   const [providers, setProviders] = useState<any[]>([])
   const [providerSearch, setProviderSearch] = useState("")
   const [searchResults, setSearchResults] = useState<any[]>([])
-  const [providerKey, setProviderKey] = useState("")
-  const [selectedProviderId, setSelectedProviderId] = useState("")
 
   const [plugins, setPlugins] = useState<any[]>([])
   const [pluginDir, setPluginDir] = useState("")
@@ -93,7 +93,10 @@ export default function ToolsV2Page() {
     api.toolsV2.listTools().then(setTools).catch(() => {})
     api.toolsV2.listProviders().then(setProviders).catch(() => {})
     api.toolsV2.listPlugins().then(setPlugins).catch(() => {})
-    api.toolsV2.getPermissionRules().then((r) => setPermissionRules(r.rules ?? [])).catch(() => {})
+    api.toolsV2.getPermissionRules().then((r) => {
+      setPermissionRules(r.rules ?? [])
+      setPermissionVersion(r.version ?? null)
+    }).catch(() => {})
   }, [])
 
   const executeTool = async () => {
@@ -106,7 +109,13 @@ export default function ToolsV2Page() {
     }
     try {
       const args = JSON.parse(toolArgs)
-      const result = await api.toolsV2.executeTool({ toolId: selectedTool, args, autoApprove: destructive })
+      const result = await api.toolsV2.executeTool({
+        toolId: selectedTool,
+        args,
+        sessionId: sessionId || undefined,
+        autoApprove: destructive,
+      })
+      if (typeof result.sessionId === "string" && result.sessionId.length > 0) setSessionId(result.sessionId)
       setToolResult(JSON.stringify(result, null, 2))
     } catch (e: any) {
       setToolResult(`Error: ${e.message}`)
@@ -117,8 +126,19 @@ export default function ToolsV2Page() {
     setPendingDestructiveTool(false)
     try {
       const args = JSON.parse(toolArgs)
-      await api.toolsV2.approveToolExecution(selectedTool!, args)
-      const result = await api.toolsV2.executeTool({ toolId: selectedTool!, args, autoApprove: true })
+      const approval = await api.toolsV2.approveToolExecution(selectedTool!, args, sessionId || undefined)
+      const approvedSessionId = typeof approval.sessionId === "string" && approval.sessionId.length > 0
+        ? approval.sessionId
+        : sessionId || undefined
+      if (approvedSessionId) setSessionId(approvedSessionId)
+      const result = await api.toolsV2.executeTool({
+        toolId: selectedTool!,
+        args,
+        sessionId: approvedSessionId,
+        autoApprove: true,
+        approvalToken: approval.token,
+      })
+      if (typeof result.sessionId === "string" && result.sessionId.length > 0) setSessionId(result.sessionId)
       setToolResult(JSON.stringify(result, null, 2))
     } catch (e: any) {
       setToolResult(`Error: ${e.message}`)
@@ -126,17 +146,22 @@ export default function ToolsV2Page() {
   }
 
   const addPermissionRule = () => {
-    if (!newPermRule.permission) return
+    if (!newPermRule.permission || permissionVersion === null) return
     const updated = [...permissionRules, newPermRule]
-    setPermissionRules(updated)
-    api.toolsV2.updatePermissionRules(updated).catch(() => {})
+    api.toolsV2.updatePermissionRules(updated, permissionVersion).then((result) => {
+      setPermissionRules(result.rules ?? updated)
+      setPermissionVersion(result.version ?? permissionVersion + 1)
+    }).catch(() => {})
     setNewPermRule({ permission: "", pattern: "*", action: "ask" })
   }
 
   const removePermissionRule = (idx: number) => {
+    if (permissionVersion === null) return
     const updated = permissionRules.filter((_, i) => i !== idx)
-    setPermissionRules(updated)
-    api.toolsV2.updatePermissionRules(updated).catch(() => {})
+    api.toolsV2.updatePermissionRules(updated, permissionVersion).then((result) => {
+      setPermissionRules(result.rules ?? updated)
+      setPermissionVersion(result.version ?? permissionVersion + 1)
+    }).catch(() => {})
   }
 
   const runLspDefinition = async () => {
@@ -209,16 +234,6 @@ export default function ToolsV2Page() {
       setSearchResults(results ?? [])
     } catch (e: any) {
       setSearchResults([])
-    }
-  }
-
-  const setApiKey = async () => {
-    if (!selectedProviderId || !providerKey) return
-    try {
-      await api.toolsV2.setProviderKey(selectedProviderId, providerKey)
-      setProviderKey("")
-    } catch (e: any) {
-      setToolResult(`Error: ${e.message}`)
     }
   }
 
@@ -618,7 +633,7 @@ export default function ToolsV2Page() {
                   <CardTitle className="text-sm flex items-center gap-2">
                     <Cpu className="h-4 w-4" /> Provider Registry
                   </CardTitle>
-                  <CardDescription className="text-xs">11 providers with 20+ models available</CardDescription>
+                  <CardDescription className="text-xs">Public provider metadata, not account credential availability</CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-2 max-h-80 overflow-auto">
                   {providers.length === 0 && (
@@ -669,25 +684,9 @@ export default function ToolsV2Page() {
                     </div>
                   )}
                   <Separator />
-                  <div className="flex items-end gap-2">
-                    <div className="flex-1 space-y-1">
-                      <label className="text-[11px] text-muted-foreground">Provider</label>
-                      <Select value={selectedProviderId} onValueChange={setSelectedProviderId}>
-                        <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="Select provider" /></SelectTrigger>
-                        <SelectContent>
-                          {providers.map((p: any) => (
-                            <SelectItem key={p.id} value={p.id} className="text-xs">{p.name}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div className="flex-1 space-y-1">
-                      <label className="text-[11px] text-muted-foreground">API Key</label>
-                      <Input type="password" placeholder="sk-..." value={providerKey}
-                        onChange={(e) => setProviderKey(e.target.value)} className="h-8 text-xs"
-                      />
-                    </div>
-                    <Button onClick={setApiKey} size="sm" className="h-8 text-xs">Set</Button>
+                  <div className="space-y-2">
+                    <p className="text-xs text-muted-foreground">Manage encrypted personal keys, rotation, removal, and administrator fallback status in the Model Hub.</p>
+                    <Button asChild variant="outline" size="sm"><Link href="/models">Manage personal provider keys</Link></Button>
                   </div>
                 </CardContent>
               </Card>

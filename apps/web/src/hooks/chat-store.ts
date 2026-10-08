@@ -87,7 +87,7 @@ interface ChatState {
   createSession: () => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   selectSession: (id: string) => void;
-  sendMessage: (content: string, model?: string, files?: { name: string; type: string; size: number }[]) => Promise<void>;
+  sendMessage: (content: string, model?: string, files?: { name: string; type: string; size: number }[], provider?: string) => Promise<void>;
   stopStreaming: () => void;
   appendToMessage: (sessionId: string, content: string) => void;
   setStreaming: (streaming: boolean) => void;
@@ -103,8 +103,6 @@ function parseSSEChunk(chunk: string, onData: (data: string) => void) {
     }
   }
 }
-
-const persisted = loadFromStorage()
 
 export const useChatStore = create<ChatState>((set, get) => ({
   sessions: [],
@@ -140,16 +138,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return
       }
     } catch {}
-
-    if (persisted) {
-      set({
-        sessions: persisted.sessions,
-        currentSessionId: persisted.sessions?.[0]?.id ?? null,
-        messages: persisted.messages,
-        loading: false,
-      })
-      return
-    }
 
     set({ loading: false })
   },
@@ -223,7 +211,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     get().loadMessages(id)
   },
 
-  sendMessage: async (content, model?, files?) => {
+  sendMessage: async (content, model?, files?, provider?) => {
     const { currentSessionId } = get()
     if (!currentSessionId) return
 
@@ -417,6 +405,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         sessionId: currentSessionId,
         content,
         model: model || undefined,
+        provider: provider || undefined,
         files: files?.map(f => ({ url: f.name, type: f.type })) || undefined,
       })
 

@@ -78,6 +78,7 @@ const enforceUsageLimits = t.middleware(async ({ ctx, next }) => {
 
 export const router = t.router;
 export const publicProcedure = t.procedure;
+export const authenticatedProcedure = t.procedure.use(isAuthed).use(enforceRateLimit);
 export const protectedProcedure = t.procedure.use(isAuthed).use(enforceRateLimit).use(enforceUsageLimits);
 
 const isAdmin = t.middleware(async ({ ctx, next }) => {

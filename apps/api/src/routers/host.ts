@@ -2,6 +2,7 @@ import { z } from "zod";
 import crypto from "crypto";
 import { TRPCError } from "@trpc/server";
 import { prisma } from "@flowmind/db";
+import { emailSchema } from "@flowmind/shared";
 import { router, t, publicProcedure, protectedProcedure } from "../middleware/trpc";
 import { diffGraphs, mergeGraphs, validateGraph } from "@flowmind/pipeline-engine";
 import { normalizeGraph } from "../lib/llm-factory";
@@ -122,7 +123,7 @@ export const hostRouter = router({
     }),
 
   addGroupMember: protectedProcedure
-    .input(z.object({ groupId: z.string(), email: z.string().email(), role: z.enum(["OWNER", "ADMIN", "MEMBER", "VIEWER"]).default("MEMBER") }))
+    .input(z.object({ groupId: z.string(), email: emailSchema, role: z.enum(["OWNER", "ADMIN", "MEMBER", "VIEWER"]).default("MEMBER") }))
     .mutation(async ({ input, ctx }) => {
       const roles = await userGroupRoles(ctx.userId!);
       const myRole = roles.get(input.groupId);

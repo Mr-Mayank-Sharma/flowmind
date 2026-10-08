@@ -1,4 +1,4 @@
-import { executeTool, getTool, listTools, getToolNames, registerAllTools, type ToolResult } from "../tools/index.js"
+import { executeTool, getTool, listTools, getToolNames, registerAllTools, type ToolContext, type ToolResult } from "../tools/index.js"
 import chalk from "chalk"
 
 // Ensure all tools are registered
@@ -19,7 +19,7 @@ export interface AgentRun {
   success: boolean
 }
 
-export async function runAgentTask(task: string): Promise<AgentRun> {
+export async function runAgentTask(task: string, context?: ToolContext): Promise<AgentRun> {
   const run: AgentRun = { task, steps: [], finalAnswer: "", success: false }
 
   console.log(chalk.dim(`\n  ── Planning how to: ${task.slice(0, 80)}${task.length > 80 ? "..." : ""} ──\n`))
@@ -29,11 +29,11 @@ export async function runAgentTask(task: string): Promise<AgentRun> {
 
   for (let i = 0; i < plan.length; i++) {
     const step = plan[i]
-    const stepResult = await executePlannedStep(step, task, i, run)
+    const stepResult = await executePlannedStep(step, task, i, run, context)
     run.steps.push(stepResult)
 
     if (!stepResult.result?.success && stepResult.action) {
-      const fallback = await tryFallback(stepResult.action, stepResult.actionInput, stepResult.observation)
+      const fallback = await tryFallback(stepResult.action, stepResult.actionInput, stepResult.observation, context)
       if (fallback) {
         console.log(chalk.yellow(`  ── Fallback succeeded ──`))
         stepResult.result = fallback
@@ -91,7 +91,8 @@ async function executePlannedStep(
   step: string,
   task: string,
   index: number,
-  run: AgentRun
+  run: AgentRun,
+  context?: ToolContext,
 ): Promise<AgentStep> {
   const agentStep: AgentStep = {
     thought: `Step ${index + 1}: ${step}`,
@@ -111,7 +112,7 @@ async function executePlannedStep(
       console.log(chalk.dim(`  ${index + 1}. Reading file: ${filePath}`))
       agentStep.action = "read_file"
       agentStep.actionInput = { path: filePath }
-      agentStep.result = await executeTool("read_file", { path: filePath })
+      agentStep.result = await executeTool("read_file", { path: filePath }, context)
       agentStep.observation = agentStep.result.success
         ? `Read ${agentStep.result.data?.shownLines || "?"} lines`
         : agentStep.result.error || "Failed"
@@ -131,7 +132,7 @@ async function executePlannedStep(
       console.log(chalk.dim(`  ${index + 1}. Editing file: ${filePath}`))
       agentStep.action = "read_file"
       agentStep.actionInput = { path: filePath }
-      agentStep.result = await executeTool("read_file", { path: filePath })
+      agentStep.result = await executeTool("read_file", { path: filePath }, context)
       agentStep.observation = agentStep.result.success ? `Read ${filePath}` : `Failed: ${agentStep.result.error}`
       break
     }
@@ -145,13 +146,13 @@ async function executePlannedStep(
       console.log(chalk.dim(`  ${index + 1}. Searching for "${pattern}" in ${searchPath}`))
       agentStep.action = "grep_code"
       agentStep.actionInput = { pattern, path: searchPath }
-      agentStep.result = await executeTool("grep_code", { pattern, path: searchPath })
+      agentStep.result = await executeTool("grep_code", { pattern, path: searchPath }, context)
       agentStep.observation = `${agentStep.result.data?.count || 0} matches found`
       if (agentStep.result.success && agentStep.result.data?.count > 0) {
         console.log(chalk.cyan(`     ${agentStep.result.output.split("\n").slice(0, 8).join("\n     ")}`))
       } else {
         // fallback: try the other search tool
-        const fallback = await executeTool("search_code", { pattern, path: searchPath })
+        const fallback = await executeTool("search_code", { pattern, path: searchPath }, context)
         if (fallback.success && fallback.data?.count > 0) {
           agentStep.result = fallback
           agentStep.observation = `${fallback.data.count} matches found`
@@ -181,7 +182,7 @@ async function executePlannedStep(
         console.log(chalk.dim(`  ${index + 1}. Running: ${command.slice(0, 80)}`))
         agentStep.action = "run_bash"
         agentStep.actionInput = { command, description: `User requested: ${task.slice(0, 60)}` }
-        agentStep.result = await executeTool("run_bash", { command })
+        agentStep.result = await executeTool("run_bash", { command }, context)
         agentStep.observation = agentStep.result.success ? "Command completed" : agentStep.result.error || "Failed"
         if (agentStep.result.success && agentStep.result.output) {
           const lines = agentStep.result.output.split("\n")
@@ -200,7 +201,7 @@ async function executePlannedStep(
         console.log(chalk.dim(`  ${index + 1}. Fetching: ${url}`))
         agentStep.action = "web_fetch"
         agentStep.actionInput = { url }
-        agentStep.result = await executeTool("web_fetch", { url })
+        agentStep.result = await executeTool("web_fetch", { url }, context)
         agentStep.observation = agentStep.result.success ? `Fetched ${agentStep.result.data?.size || 0} chars` : agentStep.result.error || "Failed"
       } else {
         const searchQuery = task.replace(/(?:search|find|look up|fetch|get)\s*/i, "").trim()
@@ -208,7 +209,7 @@ async function executePlannedStep(
           console.log(chalk.dim(`  ${index + 1}. Searching web: ${searchQuery}`))
           agentStep.action = "web_search"
           agentStep.actionInput = { query: searchQuery }
-          agentStep.result = await executeTool("web_search", { query: searchQuery })
+          agentStep.result = await executeTool("web_search", { query: searchQuery }, context)
           agentStep.observation = agentStep.result.success ? `${agentStep.result.data?.count || 0} results` : agentStep.result.error || "Failed"
         } else {
           agentStep.observation = "No URL or search query identified"
@@ -223,7 +224,7 @@ async function executePlannedStep(
     case "list_agents": {
       agentStep.action = "list_agents"
       agentStep.actionInput = {}
-      agentStep.result = await executeTool("list_agents", {})
+      agentStep.result = await executeTool("list_agents", {}, context)
       agentStep.observation = `${agentStep.result.data?.agents?.length || 0} agents found`
       if (agentStep.result.success) console.log(chalk.cyan(`     ${agentStep.result.output.replace(/\n/g, "\n     ")}`))
       break
@@ -253,7 +254,7 @@ async function executePlannedStep(
     case "get_status": {
       agentStep.action = "get_system_status"
       agentStep.actionInput = {}
-      agentStep.result = await executeTool("get_system_status", {})
+      agentStep.result = await executeTool("get_system_status", {}, context)
       agentStep.observation = "System status retrieved"
       if (agentStep.result.success) console.log(chalk.cyan(`     ${agentStep.result.output.replace(/\n/g, "\n     ")}`))
       break
@@ -265,7 +266,7 @@ async function executePlannedStep(
       console.log(chalk.dim(`  ${index + 1}. Listing directory: ${dir}`))
       agentStep.action = "list_files"
       agentStep.actionInput = { path: dir }
-      agentStep.result = await executeTool("list_files", { path: dir })
+      agentStep.result = await executeTool("list_files", { path: dir }, context)
       agentStep.observation = agentStep.result.success ? `Found ${agentStep.result.data?.count || 0} entries in ${dir}` : agentStep.result.error || "Failed"
       if (agentStep.result.success) {
         console.log(chalk.cyan(`     ${agentStep.result.output.split("\n").slice(0, 15).join("\n     ")}`))
@@ -276,7 +277,7 @@ async function executePlannedStep(
     case "check_directory": {
       agentStep.action = "list_files"
       agentStep.actionInput = { path: "." }
-      agentStep.result = await executeTool("list_files", { path: "." })
+      agentStep.result = await executeTool("list_files", { path: "." }, context)
       agentStep.observation = agentStep.result.success ? `Found ${agentStep.result.data?.count || 0} entries` : "Failed"
       if (agentStep.result.success) {
         console.log(chalk.dim(`  ${index + 1}. Current directory: ${agentStep.result?.data?.count || 0} items`))
@@ -349,7 +350,8 @@ async function executePlannedStep(
 async function tryFallback(
   action: string | null,
   actionInput: Record<string, any> | null,
-  observation: string
+  observation: string,
+  context?: ToolContext,
 ): Promise<ToolResult | null> {
   if (!action || !actionInput) return null
 
@@ -357,11 +359,11 @@ async function tryFallback(
     return null
   }
   if (action === "web_fetch" && actionInput.url) {
-    const result = await executeTool("web_search", { query: actionInput.url.replace(/https?:\/\//, "").split("/")[0] })
+    const result = await executeTool("web_search", { query: actionInput.url.replace(/https?:\/\//, "").split("/")[0] }, context)
     if (result.success) return result
   }
   if (action === "search_code") {
-    const result = await executeTool("grep_code", actionInput)
+    const result = await executeTool("grep_code", actionInput, context)
     return result.success && result.data?.count > 0 ? result : null
   }
 

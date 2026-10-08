@@ -1,14 +1,13 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest"
-import fs from "node:fs"
-import os from "node:os"
-import path from "node:path"
+import { describe, it, expect } from "vitest"
 import { executeNode } from "../runners"
-import type { PipelineNode, ExecutionContext, PipelineGraph } from "../types"
+import type { PipelineNode, ExecutionContext, PipelineWorkspaceCapability } from "../types"
+import { makeOwnerContext } from "./owner-context"
 
 function makeContext(overrides: Partial<ExecutionContext> = {}): ExecutionContext {
   return {
     runId: "test-run",
     pipelineId: "test-pipeline",
+    ownerContext: makeOwnerContext(),
     graph: { nodes: [], edges: [] },
     input: {},
     outputs: new Map(),
@@ -22,57 +21,20 @@ function makeContext(overrides: Partial<ExecutionContext> = {}): ExecutionContex
 }
 
 describe("sqliteQuery node", () => {
-  let root: string
-  let dbFile: string
-
-  beforeAll(async () => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), "fm-sqlite-"))
-    dbFile = path.join(root, "test.db")
-    process.env.PIPELINE_FILE_ROOT = root
-    const { DatabaseSync } = await import("node:sqlite") as typeof import("node:sqlite")
-    const db = new DatabaseSync(dbFile)
-    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)")
-    const ins = db.prepare("INSERT INTO items (name, qty) VALUES (?, ?)")
-    ins.run("apple", 3)
-    ins.run("banana", 5)
-    db.close()
-  })
-
-  afterAll(() => {
-    delete process.env.PIPELINE_FILE_ROOT
-    fs.rmSync(root, { recursive: true, force: true })
-  })
-
   function node(config: Record<string, unknown>): PipelineNode {
     return { id: "n1", type: "sqliteQuery", label: "SQLite", position: { x: 0, y: 0 }, config }
   }
 
-  it("returns rows from a read-only SELECT", async () => {
-    const result = await executeNode(
-      node({ file: "test.db", query: "SELECT name, qty FROM items ORDER BY qty DESC" }),
-      makeContext(),
-    )
-    const out = result.output as any
-    expect(out.error).toBeUndefined()
-    expect(out.rowCount).toBe(2)
-    expect(out.rows).toEqual([
-      { name: "banana", qty: 5 },
-      { name: "apple", qty: 3 },
-    ])
-  })
-
-  it("refuses a non-SELECT statement when writes are not enabled", async () => {
-    process.env.PIPELINE_DB_ALLOW_WRITE = "false"
-    const result = await executeNode(node({ file: "test.db", query: "DELETE FROM items WHERE qty = 5" }), makeContext())
+  it("fails closed without an owner-scoped database adapter", async () => {
+    const result = await executeNode(node({ file: "test.db", query: "SELECT 1" }), makeContext())
     const out = result.output as any
     expect(out.rowCount).toBe(0)
-    expect(out.error).toMatch(/read-only|blocked|DDL/i)
+    expect(out.error).toMatch(/workspace database adapter/i)
   })
 
-  it("refuses a path that escapes the configured root", async () => {
+  it("does not infer a host database path from caller input", async () => {
     const result = await executeNode(node({ file: "../outside.db", query: "SELECT 1" }), makeContext())
-    const out = result.output as any
-    expect(out.error).toMatch(/escapes/i)
+    expect((result.output as any).error).toMatch(/workspace database adapter/i)
   })
 })
 
@@ -122,39 +84,59 @@ describe("transform node", () => {
 })
 
 describe("fileIo node", () => {
-  let root: string
-
-  beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), "fm-fileio-"))
-    process.env.PIPELINE_FILE_ROOT = root
-  })
-
-  afterEach(() => {
-    delete process.env.PIPELINE_FILE_ROOT
-    fs.rmSync(root, { recursive: true, force: true })
-  })
+  function workspace(): PipelineWorkspaceCapability {
+    const files = new Map<string, Uint8Array>()
+    return {
+      ownerId: "owner-a",
+      relativePath(input) {
+        if (typeof input !== "string" || !input.trim()) throw new Error("A valid file path is required")
+        const normalized = input.replaceAll("\\", "/")
+        if (normalized.startsWith("/") || /^[a-z]:\//i.test(normalized)) throw new Error("Absolute paths are not allowed")
+        if (normalized.split("/").some((part) => part === "..")) throw new Error("Path escapes the owner workspace")
+        return normalized
+      },
+      async readFile(input) {
+        const value = files.get(input)
+        if (!value) throw new Error(`File does not exist: ${input}`)
+        return value
+      },
+      async writeFile(input, value) {
+        files.set(input, typeof value === "string" ? Buffer.from(value) : value)
+      },
+      async deleteFile(input) {
+        files.delete(input)
+      },
+    }
+  }
 
   function node(config: Record<string, unknown>): PipelineNode {
     return { id: "n1", type: "fileIo", label: "File", position: { x: 0, y: 0 }, config }
   }
 
   it("writes and reads a JSON file inside the root", async () => {
-    const write = await executeNode(node({ action: "write", file: "out/data.json", data: { a: 1, b: "two" } }), makeContext())
+    const pipelineWorkspace = workspace()
+    const context = makeContext({ pipelineWorkspace })
+    const write = await executeNode(node({ action: "write", file: "out/data.json", data: { a: 1, b: "two" } }), context)
     expect((write.output as any).written).toBe(true)
 
-    const read = await executeNode(node({ action: "read", file: "out/data.json" }), makeContext())
+    const read = await executeNode(node({ action: "read", file: "out/data.json" }), context)
     const out = read.output as any
     expect(out.data).toEqual({ a: 1, b: "two" })
     expect(out.size).toBeGreaterThan(0)
   })
 
   it("refuses a path that escapes the root via traversal", async () => {
-    const result = await executeNode(node({ action: "write", file: "../../etc/evil.txt", data: "x" }), makeContext())
+    const result = await executeNode(node({ action: "write", file: "../../etc/evil.txt", data: "x" }), makeContext({ pipelineWorkspace: workspace() }))
     expect((result.output as any).error).toMatch(/escapes/i)
   })
 
   it("refuses an absolute path", async () => {
-    const result = await executeNode(node({ action: "read", file: "C:/Windows/win.ini" }), makeContext())
+    const result = await executeNode(node({ action: "read", file: "C:/Windows/win.ini" }), makeContext({ pipelineWorkspace: workspace() }))
     expect((result.output as any).error).toMatch(/absolute/i)
+  })
+
+  it("fails closed when the workspace capability is absent", async () => {
+    const result = await executeNode(node({ action: "read", file: "out/data.json" }), makeContext())
+    expect((result.output as any).error).toMatch(/workspace capability/i)
   })
 })

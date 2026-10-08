@@ -5,65 +5,154 @@ import { router, protectedProcedure } from "../middleware/trpc";
 import { prisma } from "@flowmind/db";
 import { toolRegistry } from "@flowmind/tool-system";
 import { evaluate } from "@flowmind/permission";
-import { lspManager } from "@flowmind/lsp";
-import { SnapshotManager } from "@flowmind/snapshot";
-import { SessionEngine } from "@flowmind/session-engine";
 import { providerRegistry } from "@flowmind/provider-registry";
 import { pluginEngine } from "@flowmind/plugin-engine";
 import { createTodoWriteTool } from "@flowmind/tool-system";
-import { encrypt, decrypt } from "../lib/crypto";
+import { withOwnerWorkspace } from "../services/tenant-workspace";
+import { ProviderCredentialError, providerCredentials, providerIdSchema, providerKeyInputSchema } from "../services/provider-credentials";
+import { getDurableApprovalStore, RedisUnavailableError } from "../lib/redis";
+import {
+  createPrismaToolSessionRepository,
+  InvalidToolSessionTtlError,
+  ToolSessionClosedError,
+  ToolSessionExpiredError,
+  ToolSessionNotFoundError,
+  ToolSessionService,
+  ToolSessionVersionConflictError,
+  DEFAULT_TOOL_SESSION_TTL_MS,
+  MAX_TOOL_SESSION_TTL_MS,
+  MIN_TOOL_SESSION_TTL_MS,
+} from "../services/tool-sessions";
+import {
+  DESTRUCTIVE_TOOL_IDS,
+  ToolExecutionDeniedError,
+  ToolExecutionNotFoundError,
+  ToolExecutionService,
+} from "../services/tool-execution";
+import { createPrismaToolMutationRepository, ToolMutationService } from "../services/tool-mutations";
+import { WorkspaceSnapshotService } from "../services/workspace-snapshots";
 
-const sessionEngines = new Map<string, SessionEngine>();
-const snapshotManagers = new Map<string, SnapshotManager>();
-const permissionRulesByUser = new Map<string, Array<{ permission: string; pattern: string; action: "allow" | "deny" | "ask" }>>();
+async function providerCredentialOperation<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (!(error instanceof ProviderCredentialError)) throw error;
+    const code = error.code === "UNKNOWN_PROVIDER" ? "NOT_FOUND"
+      : error.code === "CREDENTIAL_STORAGE_UNAVAILABLE" ? "INTERNAL_SERVER_ERROR"
+      : "BAD_REQUEST";
+    throw new TRPCError({ code, message: error.message });
+  }
+}
 
-const DESTRUCTIVE_TOOLS = new Set(["bash", "write", "edit", "apply_patch", "applypatch", "update_todos"]);
+const toolSessionService = new ToolSessionService(createPrismaToolSessionRepository(prisma));
 
 const APPROVAL_TTL_MS = 60_000;
-interface ToolApproval {
-  token: string;
-  userId: string;
-  toolId: string;
-  argsHash: string;
-  expiresAt: number;
+const toolApprovalSchema = z.object({
+  userId: z.string().min(1),
+  toolId: z.string().min(1),
+  argsHash: z.string().min(1),
+  sessionId: z.string().min(1),
+  policyVersion: z.number().int().min(1),
+});
+type ToolApproval = z.infer<typeof toolApprovalSchema>;
+const durableApprovalStore = getDurableApprovalStore();
+const toolMutationService = new ToolMutationService(createPrismaToolMutationRepository(prisma));
+const toolExecutionService = new ToolExecutionService(toolSessionService, toolRegistry, withOwnerWorkspace, toolMutationService);
+
+const lspFileInput = z.object({ filePath: z.string().min(1).max(4_096) });
+const lspPositionInput = lspFileInput.extend({
+  line: z.number().int().min(0).max(1_000_000),
+  column: z.number().int().min(0).max(1_000_000),
+});
+
+async function rejectUnscopedLsp(ownerId: string, filePath: string): Promise<never> {
+  return withOwnerWorkspace(ownerId, async (workspace) => {
+    try {
+      workspace.relativePath(filePath);
+    } catch {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "LSP paths must be owner-relative" });
+    }
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "LSP is unavailable until an owner-scoped language-server sandbox is configured",
+    });
+  });
 }
-const pendingToolApprovals = new Map<string, ToolApproval>();
 
 function hashToolArgs(args: Record<string, unknown>): string {
-  return JSON.stringify(args);
+  return crypto.createHash("sha256").update(canonicalize(args)).digest("hex");
 }
 
-function pruneExpiredApprovals(now: number): void {
-  for (const [token, approval] of pendingToolApprovals) {
-    if (approval.expiresAt < now) pendingToolApprovals.delete(token);
+function canonicalize(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return JSON.stringify(value);
   }
+  if (typeof value === "undefined") return "undefined";
+  if (Array.isArray(value)) return `[${value.map(canonicalize).join(",")}]`;
+  if (typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalize(entry)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(String(value));
 }
 
-function consumeToolApproval(userId: string, toolId: string, args: Record<string, unknown>): boolean {
-  const now = Date.now();
-  pruneExpiredApprovals(now);
-  const argsHash = hashToolArgs(args);
-  for (const [token, approval] of pendingToolApprovals) {
-    if (approval.userId === userId && approval.toolId === toolId && approval.argsHash === argsHash) {
-      pendingToolApprovals.delete(token);
-      return true;
-    }
-  }
-  return false;
+function approvalKey(token: string): string {
+  return `flowmind:tool-approval:${token}`;
 }
 
-function getSessionEngine(sessionId: string): SessionEngine {
-  if (!sessionEngines.has(sessionId)) {
-    sessionEngines.set(sessionId, new SessionEngine());
-  }
-  return sessionEngines.get(sessionId)!;
+function isMatchingApproval(
+  approval: ToolApproval,
+  userId: string,
+  toolId: string,
+  args: Record<string, unknown>,
+  sessionId: string,
+  policyVersion: number,
+): boolean {
+  return approval.userId === userId
+    && approval.toolId === toolId
+    && approval.argsHash === hashToolArgs(args)
+    && approval.sessionId === sessionId
+    && approval.policyVersion === policyVersion;
 }
 
-function getSnapshotManager(userId: string): SnapshotManager {
-  if (!snapshotManagers.has(userId)) {
-    snapshotManagers.set(userId, new SnapshotManager(process.cwd()));
+async function consumeToolApproval(
+  userId: string,
+  toolId: string,
+  args: Record<string, unknown>,
+  sessionId: string,
+  policyVersion: number,
+  token: string,
+): Promise<boolean> {
+  const serializedApproval = await durableApprovalStore.consume(approvalKey(token));
+  if (!serializedApproval) return false;
+
+  let parsedApproval: unknown;
+  try {
+    parsedApproval = JSON.parse(serializedApproval);
+  } catch {
+    return false;
   }
-  return snapshotManagers.get(userId)!;
+  const approval = toolApprovalSchema.safeParse(parsedApproval);
+  return approval.success && isMatchingApproval(approval.data, userId, toolId, args, sessionId, policyVersion);
+}
+
+function throwToolSessionError(error: unknown): never {
+  if (error instanceof ToolSessionNotFoundError) {
+    throw new TRPCError({ code: "NOT_FOUND", message: error.message });
+  }
+  if (error instanceof ToolSessionExpiredError || error instanceof ToolSessionClosedError) {
+    throw new TRPCError({ code: "PRECONDITION_FAILED", message: error.message });
+  }
+  if (error instanceof ToolSessionVersionConflictError) {
+    throw new TRPCError({ code: "CONFLICT", message: error.message });
+  }
+  if (error instanceof InvalidToolSessionTtlError) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: error.message });
+  }
+  throw error;
 }
 
 async function isAdmin(ctx: { userId: string | null }): Promise<boolean> {
@@ -102,42 +191,104 @@ export const toolsV2Router = router({
     .input(z.object({
       toolId: z.string(),
       args: z.record(z.unknown()),
+      sessionId: z.string().min(1).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
-      const tool = toolRegistry.get(input.toolId);
-      if (!tool) throw new TRPCError({ code: "NOT_FOUND", message: `Tool ${input.toolId} not found` });
-      if (!DESTRUCTIVE_TOOLS.has(input.toolId)) return { approved: true, token: "" };
+       const tool = toolRegistry.get(input.toolId);
+       if (!tool) throw new TRPCError({ code: "NOT_FOUND", message: `Tool ${input.toolId} not found` });
+       if (!DESTRUCTIVE_TOOL_IDS.has(input.toolId)) return { approved: true, token: "", sessionId: input.sessionId };
 
-      const now = Date.now();
-      pruneExpiredApprovals(now);
-      const token = crypto.randomUUID();
-      pendingToolApprovals.set(token, {
-        token,
-        userId: ctx.userId!,
-        toolId: input.toolId,
-        argsHash: hashToolArgs(input.args),
-        expiresAt: now + APPROVAL_TTL_MS,
-      });
-      return { approved: true, token };
-    }),
+       let toolSession;
+       try {
+         toolSession = input.sessionId
+           ? await toolSessionService.requireActive(ctx.userId!, input.sessionId)
+           : await toolSessionService.create(ctx.userId!);
+       } catch (error) {
+         throwToolSessionError(error);
+       }
+       let permissionState;
+       try {
+         permissionState = await toolSessionService.getPermissionState(ctx.userId!);
+       } catch (error) {
+         throwToolSessionError(error);
+       }
+
+       const token = crypto.randomUUID();
+       try {
+         await durableApprovalStore.put(approvalKey(token), JSON.stringify({
+           userId: ctx.userId!,
+           toolId: input.toolId,
+           argsHash: hashToolArgs(input.args),
+           sessionId: toolSession.id,
+           policyVersion: permissionState.version,
+         } satisfies ToolApproval), APPROVAL_TTL_MS);
+       } catch (error) {
+         if (!(error instanceof RedisUnavailableError)) throw error;
+         throw new TRPCError({
+           code: "INTERNAL_SERVER_ERROR",
+           message: "Approval service unavailable; destructive execution is blocked",
+         });
+       }
+       return { approved: true, token, sessionId: toolSession.id };
+     }),
 
   executeTool: protectedProcedure
     .input(z.object({
-      toolId: z.string(),
-      args: z.record(z.unknown()),
-      sessionId: z.string().optional(),
-      autoApprove: z.boolean().default(false),
-    }))
+       toolId: z.string(),
+       args: z.record(z.unknown()),
+       sessionId: z.string().optional(),
+       autoApprove: z.boolean().default(false),
+       approvalToken: z.string().min(1).optional(),
+     }))
     .mutation(async ({ input, ctx }) => {
       const tool = toolRegistry.get(input.toolId);
       if (!tool) throw new TRPCError({ code: "NOT_FOUND", message: `Tool ${input.toolId} not found` });
 
-      const isDestructive = DESTRUCTIVE_TOOLS.has(input.toolId);
-      let approved = false;
-      if (isDestructive && input.autoApprove) {
-        approved = consumeToolApproval(ctx.userId!, input.toolId, input.args);
-        if (!approved) {
-          throw new TRPCError({
+       const isDestructive = DESTRUCTIVE_TOOL_IDS.has(input.toolId);
+       let approved = false;
+       let toolSession;
+       if (isDestructive && input.autoApprove) {
+         if (!input.approvalToken) {
+           throw new TRPCError({
+             code: "FORBIDDEN",
+              message: `Tool ${input.toolId} requires a one-use approval token before executing.`,
+            });
+          }
+          if (!input.sessionId) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: `Tool ${input.toolId} approval must be bound to an active tool session.`,
+            });
+          }
+          try {
+            toolSession = await toolSessionService.requireActive(ctx.userId!, input.sessionId);
+          } catch (error) {
+            throwToolSessionError(error);
+          }
+          let permissionState;
+          try {
+            permissionState = await toolSessionService.getPermissionState(ctx.userId!);
+          } catch (error) {
+            throwToolSessionError(error);
+          }
+          try {
+            approved = await consumeToolApproval(
+              ctx.userId!,
+              input.toolId,
+              input.args,
+              toolSession.id,
+              permissionState.version,
+              input.approvalToken,
+            );
+         } catch (error) {
+           if (!(error instanceof RedisUnavailableError)) throw error;
+           throw new TRPCError({
+             code: "INTERNAL_SERVER_ERROR",
+             message: "Approval service unavailable; destructive execution is blocked",
+           });
+         }
+         if (!approved) {
+           throw new TRPCError({
             code: "FORBIDDEN",
             message: `Tool ${input.toolId} modifies the filesystem or runs commands. No server-side approval found; request approval before executing.`,
           });
@@ -149,50 +300,62 @@ export const toolsV2Router = router({
         });
       }
 
-      const sessionId = input.sessionId ?? `session_${ctx.userId}_${Date.now()}`;
-      const sessionEngine = getSessionEngine(sessionId);
-
-      const result = await tool.execute(input.args, {
-        sessionId,
-        messageId: `msg_${Date.now()}`,
-        agent: "user",
-        async ask(permInput) {
-          if (isDestructive && approved) return;
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: `Tool ${input.toolId} requires approval for: ${JSON.stringify(permInput)}`,
-          });
-        },
-        metadata(_m) {},
-      });
-
-      sessionEngine.addMessage({
-        role: "assistant",
-        content: result.output,
-        toolCalls: [{ name: input.toolId, args: input.args, result: result.output }],
-      });
-
-      return result;
+       toolSession ??= await (async () => {
+         try {
+           return input.sessionId
+             ? await toolSessionService.requireActive(ctx.userId!, input.sessionId)
+             : await toolSessionService.create(ctx.userId!);
+         } catch (error) {
+           throwToolSessionError(error);
+         }
+       })();
+      try {
+        const execution = await toolExecutionService.execute({
+          ownerId: ctx.userId!,
+          toolId: input.toolId,
+          args: input.args,
+          sessionId: toolSession.id,
+          approved,
+        });
+         return { ...execution.result, sessionId: execution.session.id };
+      } catch (error) {
+        if (error instanceof ToolExecutionNotFoundError) {
+          throw new TRPCError({ code: "NOT_FOUND", message: error.message });
+        }
+        if (error instanceof ToolExecutionDeniedError) {
+          throw new TRPCError({ code: "FORBIDDEN", message: error.message });
+        }
+        throw error;
+      }
     }),
 
   // --- Permission System ---
   getPermissionRules: protectedProcedure
     .query(async ({ ctx }) => {
-      const rules = permissionRulesByUser.get(ctx.userId!) ?? [];
-      return { rules, evaluated: rules };
+      try {
+        const state = await toolSessionService.getPermissionState(ctx.userId!);
+        return { rules: state.rules, evaluated: state.rules, version: state.version };
+      } catch (error) {
+        throwToolSessionError(error);
+      }
     }),
 
   updatePermissionRules: protectedProcedure
     .input(z.object({
+      version: z.number().int().min(1),
       rules: z.array(z.object({
-        permission: z.string(),
-        pattern: z.string(),
+        permission: z.string().min(1),
+        pattern: z.string().min(1),
         action: z.enum(["allow", "deny", "ask"]),
       })),
     }))
     .mutation(async ({ input, ctx }) => {
-      permissionRulesByUser.set(ctx.userId!, input.rules);
-      return { success: true, rules: input.rules };
+      try {
+        const state = await toolSessionService.updatePermissionState(ctx.userId!, input.version, input.rules);
+        return { success: true, rules: state.rules, version: state.version };
+      } catch (error) {
+        throwToolSessionError(error);
+      }
     }),
 
   evaluatePermission: protectedProcedure
@@ -200,116 +363,144 @@ export const toolsV2Router = router({
       permission: z.string(),
       pattern: z.string(),
     }))
-    .query(async ({ input }) => {
-      return evaluate(input.permission, input.pattern);
+    .query(async ({ input, ctx }) => {
+      try {
+        const state = await toolSessionService.getPermissionState(ctx.userId!);
+        return evaluate(input.permission, input.pattern, state.rules);
+      } catch (error) {
+        throwToolSessionError(error);
+      }
+    }),
+
+  createToolSession: protectedProcedure
+    .input(z.object({ ttlMs: z.number().int().min(MIN_TOOL_SESSION_TTL_MS).max(MAX_TOOL_SESSION_TTL_MS).optional() }))
+    .mutation(async ({ input, ctx }) => {
+      try {
+        return await toolSessionService.create(ctx.userId!, input.ttlMs ?? DEFAULT_TOOL_SESSION_TTL_MS);
+      } catch (error) {
+        throwToolSessionError(error);
+      }
+    }),
+
+  getToolSession: protectedProcedure
+    .input(z.object({ sessionId: z.string().min(1) }))
+    .query(async ({ input, ctx }) => {
+      try {
+        return await toolSessionService.get(ctx.userId!, input.sessionId);
+      } catch (error) {
+        throwToolSessionError(error);
+      }
+    }),
+
+  closeToolSession: protectedProcedure
+    .input(z.object({ sessionId: z.string().min(1) }))
+    .mutation(async ({ input, ctx }) => {
+      try {
+        return await toolSessionService.close(ctx.userId!, input.sessionId);
+      } catch (error) {
+        throwToolSessionError(error);
+      }
     }),
 
   // --- LSP Integration ---
   lspOpenFile: protectedProcedure
-    .input(z.object({ filePath: z.string() }))
-    .mutation(async ({ input }) => {
-      await lspManager.openFile(input.filePath);
-      return { success: true };
-    }),
+    .input(lspFileInput)
+    .mutation(({ input, ctx }) => rejectUnscopedLsp(ctx.userId!, input.filePath)),
 
   lspGoToDefinition: protectedProcedure
-    .input(z.object({ filePath: z.string(), line: z.number(), column: z.number() }))
-    .query(async ({ input }) => {
-      return lspManager.goToDefinition(input.filePath, input.line, input.column);
-    }),
+    .input(lspPositionInput)
+    .query(({ input, ctx }) => rejectUnscopedLsp(ctx.userId!, input.filePath)),
 
   lspFindReferences: protectedProcedure
-    .input(z.object({ filePath: z.string(), line: z.number(), column: z.number() }))
-    .query(async ({ input }) => {
-      return lspManager.findReferences(input.filePath, input.line, input.column);
-    }),
+    .input(lspPositionInput)
+    .query(({ input, ctx }) => rejectUnscopedLsp(ctx.userId!, input.filePath)),
 
   lspGetHover: protectedProcedure
-    .input(z.object({ filePath: z.string(), line: z.number(), column: z.number() }))
-    .query(async ({ input }) => {
-      return lspManager.getHover(input.filePath, input.line, input.column);
-    }),
+    .input(lspPositionInput)
+    .query(({ input, ctx }) => rejectUnscopedLsp(ctx.userId!, input.filePath)),
 
   lspGetDiagnostics: protectedProcedure
-    .input(z.object({ filePath: z.string() }))
-    .query(async ({ input }) => {
-      try {
-        const diagnostics = await lspManager.getDiagnostics(input.filePath)
-        return { supported: true, diagnostics }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "LSP diagnostics are not supported"
-        return { supported: false, message, diagnostics: [] }
-      }
-    }),
+    .input(lspFileInput)
+    .query(({ input, ctx }) => rejectUnscopedLsp(ctx.userId!, input.filePath)),
 
   // --- Snapshot System ---
   snapshotCreate: protectedProcedure
     .input(z.object({ filePath: z.string(), description: z.string().optional() }))
-    .mutation(async ({ input, ctx }) => {
-      const sm = getSnapshotManager(ctx.userId!);
-      const id = await sm.track(input.filePath, input.description);
+    .mutation(async ({ input, ctx }) => withOwnerWorkspace(ctx.userId!, async (workspace) => {
+      const id = await new WorkspaceSnapshotService(workspace).track(input.filePath, input.description);
       return { id };
-    }),
+    })),
 
   snapshotRevert: protectedProcedure
-    .mutation(async ({ ctx }) => {
-      const sm = getSnapshotManager(ctx.userId!);
-      await sm.revert();
+    .mutation(async ({ ctx }) => withOwnerWorkspace(ctx.userId!, async (workspace) => {
+      await new WorkspaceSnapshotService(workspace).revert();
       return { success: true };
-    }),
+    })),
 
   snapshotRestore: protectedProcedure
     .input(z.object({ id: z.string() }))
-    .mutation(async ({ input, ctx }) => {
-      const sm = getSnapshotManager(ctx.userId!);
-      await sm.restore(input.id);
+    .mutation(async ({ input, ctx }) => withOwnerWorkspace(ctx.userId!, async (workspace) => {
+      await new WorkspaceSnapshotService(workspace).restore(input.id);
       return { success: true };
-    }),
+    })),
 
   snapshotDiff: protectedProcedure
     .input(z.object({ filePath: z.string() }))
-    .query(async ({ input, ctx }) => {
-      const sm = getSnapshotManager(ctx.userId!);
-      return sm.diff(input.filePath);
-    }),
+    .query(async ({ input, ctx }) => withOwnerWorkspace(ctx.userId!, async (workspace) => {
+      return new WorkspaceSnapshotService(workspace).diff(input.filePath);
+    })),
 
   snapshotHistory: protectedProcedure
     .input(z.object({ filePath: z.string().optional() }))
-    .query(async ({ input, ctx }) => {
-      const sm = getSnapshotManager(ctx.userId!);
-      return sm.getHistory(input.filePath);
-    }),
+    .query(async ({ input, ctx }) => withOwnerWorkspace(ctx.userId!, async (workspace) => {
+      return new WorkspaceSnapshotService(workspace).getHistory(input.filePath);
+    })),
 
   // --- Session Engine ---
   sessionCompact: protectedProcedure
-    .input(z.object({ sessionId: z.string() }))
-    .mutation(async ({ input }) => {
-      const engine = getSessionEngine(input.sessionId);
-      const result = await engine.compact();
-      return result;
+    .input(z.object({ sessionId: z.string().min(1) }))
+    .mutation(async ({ input, ctx }) => {
+      try {
+        const session = await toolSessionService.requireActive(ctx.userId!, input.sessionId);
+         const result = await toolSessionService.compact(ctx.userId!, session.id);
+        return { ...result, sessionId: session.id };
+      } catch (error) {
+        throwToolSessionError(error);
+      }
     }),
 
   sessionGetMessages: protectedProcedure
-    .input(z.object({ sessionId: z.string() }))
-    .query(async ({ input }) => {
-      const engine = getSessionEngine(input.sessionId);
-      return engine.getMessages();
+    .input(z.object({ sessionId: z.string().min(1) }))
+    .query(async ({ input, ctx }) => {
+      try {
+        const session = await toolSessionService.requireActive(ctx.userId!, input.sessionId);
+         return toolSessionService.getMessages(ctx.userId!, session.id);
+      } catch (error) {
+        throwToolSessionError(error);
+      }
     }),
 
   sessionEstimateTokens: protectedProcedure
-    .input(z.object({ sessionId: z.string() }))
-    .query(async ({ input }) => {
-      const engine = getSessionEngine(input.sessionId);
-      return { tokens: engine.estimateTokens() };
+    .input(z.object({ sessionId: z.string().min(1) }))
+    .query(async ({ input, ctx }) => {
+      try {
+        const session = await toolSessionService.requireActive(ctx.userId!, input.sessionId);
+         return { tokens: await toolSessionService.estimateTokens(ctx.userId!, session.id) };
+      } catch (error) {
+        throwToolSessionError(error);
+      }
     }),
 
   sessionClear: protectedProcedure
-    .input(z.object({ sessionId: z.string() }))
-    .mutation(async ({ input }) => {
-      const engine = getSessionEngine(input.sessionId);
-      engine.clear();
-      sessionEngines.delete(input.sessionId);
-      return { success: true };
+    .input(z.object({ sessionId: z.string().min(1) }))
+    .mutation(async ({ input, ctx }) => {
+      try {
+        const session = await toolSessionService.requireActive(ctx.userId!, input.sessionId);
+         await toolSessionService.clearEvents(ctx.userId!, session.id);
+        return { success: true, sessionId: session.id };
+      } catch (error) {
+        throwToolSessionError(error);
+      }
     }),
 
   // --- Provider Registry ---
@@ -346,54 +537,21 @@ export const toolsV2Router = router({
     }),
 
   setProviderKey: protectedProcedure
-    .input(z.object({ providerId: z.string(), apiKey: z.string() }))
-    .mutation(async ({ input, ctx }) => {
-      const provider = providerRegistry.getProvider(input.providerId)
-      if (!provider) {
-        throw new TRPCError({ code: "NOT_FOUND", message: `Provider ${input.providerId} not found` })
-      }
-      if (provider.authType === "none") {
-        throw new TRPCError({ code: "BAD_REQUEST", message: `${input.providerId} does not require an API key` })
-      }
-
-      const encryptedValue = encrypt(input.apiKey)
-      await prisma.providerCredential.upsert({
-        where: { userId_provider: { userId: ctx.userId!, provider: input.providerId } },
-        create: { userId: ctx.userId!, provider: input.providerId, encryptedValue },
-        update: { encryptedValue },
-      })
-
-      providerRegistry.setApiKey(input.providerId, input.apiKey)
+    .input(providerKeyInputSchema)
+    .mutation(({ input, ctx }) => providerCredentialOperation(async () => {
+      await providerCredentials.save(ctx.userId!, input.providerId, input.apiKey)
       return { success: true }
-    }),
+    })),
+
+  removeProviderKey: protectedProcedure
+    .input(z.object({ providerId: providerIdSchema }).strict())
+    .mutation(({ input, ctx }) => providerCredentialOperation(async () => {
+      await providerCredentials.remove(ctx.userId!, input.providerId)
+      return { success: true }
+    })),
 
   getProviderKeys: protectedProcedure
-    .query(async ({ ctx }) => {
-      const credentials = await prisma.providerCredential.findMany({
-        where: { userId: ctx.userId! },
-        select: { provider: true, encryptedValue: true },
-      })
-
-      const persisted = new Map<string, string>()
-      for (const cred of credentials) {
-        try {
-          persisted.set(cred.provider, decrypt(cred.encryptedValue))
-        } catch {
-          // Unreadable credential (key rotation) -> treat as absent, never log plaintext
-        }
-      }
-
-      for (const [provider, key] of persisted) {
-        if (!providerRegistry.getApiKey(provider)) {
-          providerRegistry.setApiKey(provider, key)
-        }
-      }
-
-      return providerRegistry.getProviders().map((p) => ({
-        providerId: p.id,
-        hasKey: p.authType === "none" ? false : Boolean(providerRegistry.getApiKey(p.id) ?? persisted.get(p.id)),
-      }))
-    }),
+    .query(({ ctx }) => providerCredentialOperation(() => providerCredentials.status(ctx.userId!))),
 
   // --- Plugin Engine ---
   listPlugins: protectedProcedure
@@ -424,16 +582,18 @@ export const toolsV2Router = router({
         priority: z.enum(["high", "medium", "low"]),
       })),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const todoTool = createTodoWriteTool();
       const toolDef = todoTool.init();
-      const result = await toolDef.execute({ todos: input.todos }, {
+      const result = await withOwnerWorkspace(ctx.userId!, async (workspace) => toolDef.execute({ todos: input.todos }, {
+        ownerId: ctx.userId!,
+        workspace,
         sessionId: "api",
         messageId: `msg_${Date.now()}`,
         agent: "user",
         async ask() {},
         metadata() {},
-      });
+      }));
       return result;
     }),
 });

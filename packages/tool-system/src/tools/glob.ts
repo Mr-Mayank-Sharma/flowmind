@@ -1,6 +1,7 @@
-import { execSync } from "child_process"
-import path from "path"
+import { minimatch } from "minimatch"
 import type { ToolInfo, ToolContext, ExecuteResult } from "../types"
+import { requireToolWorkspace } from "../types"
+import { WorkspaceError } from "@flowmind/workspace"
 
 export const GlobToolInfo: ToolInfo = {
   id: "glob",
@@ -11,62 +12,51 @@ export const GlobToolInfo: ToolInfo = {
       type: "object",
       properties: {
         pattern: { type: "string", description: "The glob pattern to match files against (e.g. '**/*.ts', 'src/**/*.tsx')" },
-        path: { type: "string", description: "The directory to search in. Defaults to the current working directory." },
+        path: { type: "string", description: "The owner-workspace-relative directory to search in. Defaults to the workspace root." },
       },
       required: ["pattern"],
     },
     async execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ExecuteResult> {
-      const pattern = args.pattern as string
-      const searchPath = args.path as string | undefined
+      const workspace = requireToolWorkspace(ctx)
 
-      if (!pattern) throw new Error("pattern is required")
+      if (typeof args.pattern !== "string" || !args.pattern) throw new Error("pattern is required")
+      const pattern = workspace.relativePath(args.pattern)
+      const searchPath = args.path === undefined ? null : workspace.relativePath(args.path)
 
       await ctx.ask({
         permission: "glob",
         patterns: [pattern],
         always: ["*"],
-        metadata: { pattern, path: searchPath },
+        metadata: { pattern, path: searchPath ?? "." },
       })
 
-      const cwd = searchPath ? path.resolve(searchPath) : process.cwd()
       const limit = 100
+      const entries = await workspace.listFiles()
+      if (searchPath !== null && !entries.some((entry) => entry.path === searchPath && entry.kind === "directory")) {
+        throw new WorkspaceError("NOT_FOUND", "Workspace search directory was not found")
+      }
+      const prefix = searchPath === null ? "" : `${searchPath}/`
+      const matches = entries.filter((entry) => {
+        if (entry.kind !== "file" || !entry.path.startsWith(prefix)) return false
+        return minimatch(entry.path.slice(prefix.length), pattern, { matchBase: true, nonegate: true, nocomment: true })
+      })
+      const files = matches.slice(0, limit).map((entry) => entry.path)
 
-      try {
-        const output = execSync(
-          `fd --glob "${pattern.replace(/"/g, '\\"')}" "${cwd}" --max-results ${limit}`,
-          { encoding: "utf-8", maxBuffer: 1024 * 1024, timeout: 10000 }
-        )
-        const files = output.trim().split("\n").filter(Boolean)
-
-        if (files.length === 0) {
-          return {
-            title: pattern,
-            output: "No files found",
-            metadata: { count: 0, truncated: false },
-          }
-        }
-
-        const truncated = files.length === limit
-        const result = files.join("\n")
-        if (truncated) {
-          return {
-            title: pattern,
-            output: result + `\n\n(Results are truncated: showing first ${limit} results. Consider using a more specific pattern.)`,
-            metadata: { count: files.length, truncated },
-          }
-        }
-
-        return {
-          title: pattern,
-          output: result,
-          metadata: { count: files.length, truncated: false },
-        }
-      } catch (e) {
+      if (files.length === 0) {
         return {
           title: pattern,
           output: "No files found",
           metadata: { count: 0, truncated: false },
         }
+      }
+
+      const truncated = matches.length > limit
+      return {
+        title: pattern,
+        output: files.join("\n") + (truncated
+          ? `\n\n(Results are truncated: showing first ${limit} results. Consider using a more specific pattern.)`
+          : ""),
+        metadata: { count: files.length, truncated },
       }
     },
   }),

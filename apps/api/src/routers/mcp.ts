@@ -1,11 +1,15 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { router, protectedProcedure, publicProcedure } from "../middleware/trpc";
-import { McpExecutor, OAUTH_PROVIDERS, getClientId, getClientSecret, assertCommandAllowed, assertMcpRemoteUrl, McpSecurityError } from "@flowmind/mcp-executor";
-import { mcpRegistry, mcpConnectionPool, mcpToolRouter, rowToMcpServerConfig, getUserMcpServer } from "../services/mcp-client";
+import { McpExecutor, OAUTH_PROVIDERS, getClientId, getClientSecret, assertMcpRemoteUrl, McpSecurityError, requiresMcpWorkspace } from "@flowmind/mcp-executor";
+import { WorkspaceError } from "@flowmind/workspace";
+import { createAuthenticatedMcpOwnerContext, mcpRegistry, mcpConnectionPool, mcpToolRouter, mcpToolExecutionService, rowToMcpServerConfig, getUserMcpServer } from "../services/mcp-client";
 import { getContextEngine } from "../services/context-engine";
 import { SkillEngine } from "@flowmind/skill-engine";
 import { triggerPipelineForUser } from "./pipeline";
+import { buildMediaProvider } from "../services/provider-media";
+import { withOwnerWorkspace } from "../services/tenant-workspace";
+import { ToolExecutionDeniedError } from "../services/tool-execution";
 
 const tokenStore = {
   getToken: async (userId: string, provider: string) => {
@@ -76,6 +80,7 @@ const executor = new McpExecutor(mcpRegistry, mcpConnectionPool, mcpToolRouter, 
   contextEngine: getContextEngine(),
   skillEngine: new SkillEngine(),
   triggerPipeline: triggerPipelineForUser,
+  mediaProvider: buildMediaProvider,
 });
 
 const transportEnum = z.enum(["stdio", "streamable-http", "sse"]);
@@ -104,8 +109,7 @@ async function validateServerInput(input: {
   baseUrl?: string;
 }): Promise<void> {
   if (input.transport === "stdio") {
-    if (!input.command) throw new McpSecurityError("command is required for stdio servers");
-    assertCommandAllowed(input.command);
+    throw new McpSecurityError("MCP stdio transport is unavailable without a verified bounded worker capability");
   } else {
     if (!input.baseUrl) throw new McpSecurityError("baseUrl is required for remote servers");
     await assertMcpRemoteUrl(input.baseUrl);
@@ -116,6 +120,19 @@ function serverTransportToEnum(transport: "stdio" | "streamable-http" | "sse") {
   if (transport === "stdio") return "STDIO" as const;
   if (transport === "streamable-http") return "STREAMABLE_HTTP" as const;
   return "SSE" as const;
+}
+
+function mapMcpWorkspaceError(error: unknown): TRPCError {
+  if (error instanceof TRPCError) return error;
+  if (error instanceof WorkspaceError) {
+    if (error.code === "CONFINEMENT_UNAVAILABLE") {
+      return new TRPCError({ code: "PRECONDITION_FAILED", message: "MCP workspace confinement is unavailable" });
+    }
+    if (error.code === "INVALID_OWNER" || error.code === "INVALID_ROOT") {
+      return new TRPCError({ code: "PRECONDITION_FAILED", message: "MCP workspace is unavailable" });
+    }
+  }
+  return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "MCP workspace operation failed" });
 }
 
 export const mcpRouter = router({
@@ -214,9 +231,41 @@ export const mcpRouter = router({
     }),
 
   execute: protectedProcedure
-    .input(z.object({ toolName: z.string(), args: z.any() }))
+    .input(z.object({ toolName: z.string(), args: z.unknown(), serverId: z.string().min(1).optional() }))
     .mutation(async ({ input, ctx }) => {
-      return executor.execute(input.toolName, input.args, ctx.userId!);
+      const ownedServer = input.serverId ? await getUserMcpServer(ctx.userId!, input.serverId) : null;
+      if (input.serverId && !ownedServer) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "MCP server not found" });
+      }
+      try {
+        const execution = await mcpToolExecutionService.executeExternal({
+          ownerId: ctx.userId!,
+          toolId: input.toolName,
+          args: input.args,
+          dispatch: async () => {
+            const ownerContext = createAuthenticatedMcpOwnerContext(ctx.userId!);
+            if (!requiresMcpWorkspace(input.toolName)) {
+              return executor.execute(input.toolName, input.args, ctx.userId!, {
+                externalServerId: input.serverId,
+                ownerContext,
+              });
+            }
+            try {
+              return await withOwnerWorkspace(ctx.userId!, (workspace) =>
+                executor.execute(input.toolName, input.args, ctx.userId!, { workspace, externalServerId: input.serverId, ownerContext }),
+              );
+            } catch (error) {
+              throw mapMcpWorkspaceError(error);
+            }
+          },
+        });
+        return execution.result;
+      } catch (error) {
+        if (error instanceof ToolExecutionDeniedError) {
+          throw new TRPCError({ code: "FORBIDDEN", message: error.message });
+        }
+        throw error;
+      }
     }),
 
   servers: router({
@@ -354,7 +403,20 @@ export const mcpRouter = router({
         const config = rowToMcpServerConfig(owned);
         mcpRegistry.register(config);
         try {
-          return await mcpConnectionPool.callTool(config, input.toolName, input.args ?? {});
+          const ownerContext = createAuthenticatedMcpOwnerContext(ctx.userId!);
+          const execution = await mcpToolExecutionService.executeExternal({
+            ownerId: ctx.userId!,
+            toolId: `mcp.${input.id}.${input.toolName}`,
+            args: input.args ?? {},
+            dispatch: async () => {
+              const current = await ownerContext.resolveServer(input.id);
+              if (!current) throw new Error("MCP server is no longer available for this owner");
+              if (!current.enabled) throw new Error("MCP server is disabled");
+              if (!mcpToolRouter.resolve(input.toolName, current.id)) throw new Error("MCP tool is no longer registered");
+              return mcpConnectionPool.callTool(current, input.toolName, input.args ?? {});
+            },
+          });
+          return execution.result;
         } catch (err) {
           throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: err instanceof Error ? err.message : String(err) });
         }

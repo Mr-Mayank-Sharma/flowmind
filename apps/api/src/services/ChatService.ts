@@ -1,11 +1,18 @@
-import { CircuitBreaker, withRetry, logger } from "../infrastructure"
+import { logger } from "../infrastructure"
+import { z } from "zod"
 import { MessageRole } from "@flowmind/shared"
+import { prisma } from "@flowmind/db"
 import { ContextEngine, type ContextChunk } from "@flowmind/context-engine"
-import { LLMEngine, runAgentLoop, resolveDefaultOllamaModel, type AgentTool, type AgentLoopStep } from "@flowmind/llm-router"
+import { runAgentLoop, InferenceProviderError, ProviderCredentialError, type AgentTool, type AgentLoopStep } from "@flowmind/llm-router"
 import { toolRegistry } from "@flowmind/tool-system"
 import { listMcpAgentToolsForUser } from "./mcp-client"
 import { config } from "../lib/config"
-import { buildLLMConfig } from "../lib/llm-keys"
+import { buildOwnerProviderFacade, publicInferenceError, resolveInferenceTarget } from "../lib/llm-factory"
+import { openOwnerWorkspace } from "../services/tenant-workspace"
+import type { TenantWorkspace } from "@flowmind/workspace"
+import { createPrismaToolSessionRepository, ToolSessionService } from "./tool-sessions"
+import { ToolExecutionService } from "./tool-execution"
+import { createPrismaToolMutationRepository, ToolMutationService } from "./tool-mutations"
 
 let _contextEngine: ContextEngine | null = null
 function getContextEngine(): ContextEngine {
@@ -15,48 +22,43 @@ function getContextEngine(): ContextEngine {
 
 const AGENT_RUNTIME_URL = config.agentRuntimeUrl
 
-const CLOUD_DEFAULT_MODELS: Record<string, string> = {
-  openai: "gpt-4o-mini",
-  anthropic: "claude-3-5-haiku-latest",
-  google: "gemini-2.0-flash",
-  groq: "llama-3.1-8b-instant",
-  deepseek: "deepseek-chat",
-  openrouter: "openai/gpt-4o-mini",
-  together: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-  mistral: "mistral-small-latest",
-}
+const NON_DESTRUCTIVE_TOOLS = new Set(["read", "glob", "webfetch", "websearch", "http_request", "todowrite"])
+const chatToolExecution = new ToolExecutionService(
+  new ToolSessionService(createPrismaToolSessionRepository(prisma)),
+  toolRegistry,
+  undefined,
+  new ToolMutationService(createPrismaToolMutationRepository(prisma)),
+)
 
-function buildLLMEngine(): LLMEngine {
-  return new LLMEngine(buildLLMConfig(config))
-}
-
-const NON_DESTRUCTIVE_TOOLS = new Set(["read", "grep", "glob", "webfetch", "websearch", "http_request", "todowrite"])
-
-async function buildChatTools(sessionId: string, userId: string): Promise<AgentTool[]> {
+async function buildChatTools(sessionId: string, workspace: TenantWorkspace): Promise<AgentTool[]> {
   const defs = toolRegistry.all().filter((def) => NON_DESTRUCTIVE_TOOLS.has(def.id))
-  const noopCtx = {
-    sessionId,
-    messageId: `chat_${Date.now()}`,
-    agent: "chat",
-    async ask() {},
-    metadata() {},
-  }
+  let executionSession: Promise<{ id: string }> | undefined
+  const getExecutionSession = () => executionSession ??= chatToolExecution.createSession(workspace.ownerId)
 
   const localTools = defs.map((def) => ({
     name: def.id,
     description: def.description,
     parameters: def.parameters,
     async execute(args: Record<string, unknown>): Promise<string> {
-      const result = await def.execute(args, noopCtx)
-      return result.output
+      const session = await getExecutionSession()
+      const execution = await chatToolExecution.execute({
+        ownerId: workspace.ownerId,
+        toolId: def.id,
+        args,
+        sessionId: session.id,
+        workspace,
+        messageId: `chat_${sessionId}`,
+        agent: "chat",
+      })
+      return execution.result.output
     },
   }))
 
   let mcpTools: AgentTool[] = []
   try {
-    mcpTools = await listMcpAgentToolsForUser(userId)
+    mcpTools = await listMcpAgentToolsForUser(workspace.ownerId)
   } catch (err) {
-    logger.warn({ userId, err }, "MCP tool discovery failed, continuing with local tools only")
+    logger.warn({ userId: workspace.ownerId, err }, "MCP tool discovery failed, continuing with local tools only")
   }
 
   return [...localTools, ...mcpTools]
@@ -75,13 +77,22 @@ FINAL_ANSWER: your response here
 
 Always aim to be helpful, accurate, and concise.`
 
-const agentRuntimeCircuitBreaker = new CircuitBreaker(3, 30_000)
+const runtimeCredentialCode = z.enum([
+  "INVALID_OWNER", "UNKNOWN_PROVIDER", "INVALID_CREDENTIAL", "NOT_API_KEY_PROVIDER", "MISSING_CREDENTIAL",
+  "UNREADABLE_CREDENTIAL", "INVALID_OPERATOR_CREDENTIAL", "UNSUPPORTED_PROVIDER", "CREDENTIAL_STORAGE_UNAVAILABLE",
+])
+const runtimeInferenceCode = z.enum([
+  "INVALID_REQUEST", "PROVIDER_REQUIRED", "PROVIDER_UNAVAILABLE", "MODEL_REQUIRED", "MODEL_UNAVAILABLE", "AMBIGUOUS_MODEL", "UPSTREAM_ERROR", "EMPTY_RESPONSE",
+])
+const runtimeFailureSchema = z.object({ detail: z.object({ code: z.string(), status: z.number().int().min(100).max(599).optional() }) })
+const runtimeReplySchema = z.object({ session_id: z.string(), reply: z.string().max(100000) }).strict()
 
 export interface SendMessageInput {
   sessionId: string
   content: string
   files?: { url: string; type: string }[]
   model?: string
+  provider?: string
   tools?: string[]
   userId: string
 }
@@ -101,48 +112,39 @@ export interface StreamingCallbacks {
 
 export type SaveMessageFn = (role: MessageRole, content: string, options?: { error?: boolean }) => Promise<any>
 
-async function callAgentRuntime(input: SendMessageInput): Promise<{ reply: string; generated: boolean }> {
+async function callAgentRuntime(input: SendMessageInput): Promise<string> {
+  if (!config.internalApiKey?.trim() || /\p{Cc}/u.test(config.internalApiKey)) throw new InferenceProviderError("PROVIDER_UNAVAILABLE")
+  const target = await resolveInferenceTarget({ model: input.model, provider: input.provider })
   const res = await fetch(`${AGENT_RUNTIME_URL}/chat/send`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      ...(process.env.AGENT_API_KEY ? { Authorization: `Bearer ${process.env.AGENT_API_KEY}` } : {}),
+      "x-internal-token": config.internalApiKey,
     },
     body: JSON.stringify({
       session_id: input.sessionId,
       message: input.content,
       user_id: input.userId,
-      model: input.model,
+      model: target.model,
+      provider: target.provider,
       tools: input.tools,
     }),
     signal: AbortSignal.timeout(30_000),
   })
 
   if (!res.ok) {
-    throw new Error(`Agent runtime returned ${res.status}: ${res.statusText}`)
+    const failure = runtimeFailureSchema.safeParse(await res.json().catch(() => null))
+    if (!failure.success) throw new InferenceProviderError("UPSTREAM_ERROR", res.status)
+    const credential = runtimeCredentialCode.safeParse(failure.data.detail.code)
+    if (credential.success) throw new ProviderCredentialError(credential.data)
+    const inference = runtimeInferenceCode.safeParse(failure.data.detail.code)
+    throw new InferenceProviderError(inference.success ? inference.data : "UPSTREAM_ERROR", failure.data.detail.status ?? res.status)
   }
 
-  const data = await res.json()
-  const rawReply = typeof data?.reply === "string" ? data.reply : ""
-  return { reply: rawReply || "I processed your request.", generated: rawReply.trim().length > 0 }
-}
-
-async function callAgentRuntimeWithRetry(input: SendMessageInput): Promise<{ reply: string; isFallback: boolean; generated: boolean }> {
-  return agentRuntimeCircuitBreaker.call(
-    () =>
-      withRetry(() => callAgentRuntime(input), {
-        maxRetries: 2,
-        baseDelayMs: 500,
-        retryOn: (err) => {
-          const status = (err as any)?.status
-          return !status || status >= 500 || status === 429
-        },
-      }).then((result) => ({ ...result, isFallback: false })),
-    async () => {
-      logger.warn("Circuit breaker open for agent runtime, using fallback")
-      return { reply: "The agent runtime is temporarily unavailable. Your message has been saved.", isFallback: true, generated: false }
-    },
-  )
+  const data = runtimeReplySchema.safeParse(await res.json())
+  if (!data.success || data.data.session_id !== input.sessionId) throw new InferenceProviderError("UPSTREAM_ERROR")
+  if (!data.data.reply.trim()) throw new InferenceProviderError("EMPTY_RESPONSE")
+  return data.data.reply
 }
 
 export class ChatService {
@@ -164,12 +166,12 @@ export class ChatService {
       } catch {
         logger.debug({ userId: input.userId, sessionId: input.sessionId }, "Context engine search failed, proceeding without context");
       }
-      const result = await callAgentRuntimeWithRetry(enhancedInput)
-      reply = result.reply
-      isError = result.isFallback || !result.generated
+      reply = await callAgentRuntime(enhancedInput)
+      isError = false
     } catch (err) {
-      logger.error({ err, sessionId: input.sessionId, durationMs: Date.now() - startTime }, "Agent runtime call failed after all retries")
-      reply = "I encountered an error processing your request. Please try again."
+      const safe = publicInferenceError(err)
+      logger.error({ err: safe, sessionId: input.sessionId, durationMs: Date.now() - startTime }, "Agent runtime call failed")
+      reply = safe.message
       isError = true
     }
 
@@ -186,7 +188,6 @@ export class ChatService {
     callbacks?: StreamingCallbacks,
   ): Promise<{ message: any; reply: string; steps: AgentLoopStep[]; iterations: number; error: boolean }> {
     const startTime = Date.now()
-    const requestedModel = input.model?.trim() || ""
 
     await saveMessage(MessageRole.USER, input.content)
 
@@ -201,100 +202,51 @@ export class ChatService {
       logger.debug({ userId: input.userId, sessionId: input.sessionId }, "Context engine search failed, proceeding without context")
     }
 
-    const engine = buildLLMEngine()
-    let provider
     try {
-      provider = engine.getProvider("openai") || engine.getProvider("anthropic") || engine.getProvider("ollama")
-    } catch (err) {
-      // Returning no provider is routine -- it means none is configured. A provider
-      // *lookup that throws* is not: it points at a broken provider registry, and the
-      // fallback below would quietly answer from whichever provider happened to be
-      // first. Recorded at warn so the real fault is visible while the user still gets
-      // a reply.
-      logger.warn({ err, userId: input.userId, sessionId: input.sessionId }, "provider lookup threw; falling back to the first registered provider")
-    }
-    if (!provider) {
-      const providers = engine.getProviders()
-      provider = providers[0]
-    }
-
-    if (!provider) {
-      const reply = "No LLM provider is configured. Please add an API key in Settings."
-      const assistantMessage = await saveMessage(MessageRole.ASSISTANT, reply, { error: true })
-      callbacks?.onError(new Error(reply))
-      return { message: assistantMessage, reply, steps: [], iterations: 0, error: true }
-    }
-
-    let model: string
-    if (requestedModel) {
-      const local = await resolveDefaultOllamaModel(requestedModel)
-      model = local || requestedModel
-    } else if (provider.id === "ollama" || provider.id === "local") {
-      model = (await resolveDefaultOllamaModel()) || "tinyllama"
-    } else {
-      model = CLOUD_DEFAULT_MODELS[provider.id] ?? "tinyllama"
-    }
-
-    const tools = await buildChatTools(input.sessionId, input.userId)
-
-    try {
-      const result = await runAgentLoop({
-        provider,
-        model,
-        systemPrompt: CHAT_SYSTEM_PROMPT,
-        userMessage: enrichedContent,
-        tools,
-        maxIterations: 25,
-        maxTokens: 4096,
-        onStep: (step) => callbacks?.onStep(step),
-      })
+      const target = await resolveInferenceTarget({ model: input.model, provider: input.provider })
+      const provider = buildOwnerProviderFacade(input.userId, target)
+      const workspace = await openOwnerWorkspace(input.userId)
+      let result: Awaited<ReturnType<typeof runAgentLoop>>
+      try {
+        const tools = await buildChatTools(input.sessionId, workspace)
+        result = await runAgentLoop({
+          provider,
+          model: target.model,
+          systemPrompt: CHAT_SYSTEM_PROMPT,
+          userMessage: enrichedContent,
+          tools,
+          maxIterations: 25,
+          maxTokens: 4096,
+          onStep: (step) => callbacks?.onStep(step),
+        })
+      } finally {
+        await workspace.close()
+      }
 
       const rawReply = typeof result.response === "string" ? result.response : ""
-      const reply = rawReply || "I processed your request."
-      const isError = rawReply.trim().length === 0
-      const assistantMessage = await saveMessage(MessageRole.ASSISTANT, reply, { error: isError })
+      if (!rawReply.trim()) throw new InferenceProviderError("EMPTY_RESPONSE")
+      const reply = rawReply
+      const assistantMessage = await saveMessage(MessageRole.ASSISTANT, reply, { error: false })
 
       logger.info({
         sessionId: input.sessionId,
         durationMs: Date.now() - startTime,
         userId: input.userId,
         iterations: result.iterations,
-        error: isError,
+        error: false,
         toolCalls: result.steps.filter((s) => s.type === "tool_call").length,
       }, "Agent loop completed")
 
-      callbacks?.onDone({ reply, steps: result.steps, iterations: result.iterations, error: isError })
+      callbacks?.onDone({ reply, steps: result.steps, iterations: result.iterations, error: false })
 
-      return { message: assistantMessage, reply, steps: result.steps, iterations: result.iterations, error: isError }
+      return { message: assistantMessage, reply, steps: result.steps, iterations: result.iterations, error: false }
     } catch (err) {
-      logger.error({ err, sessionId: input.sessionId, durationMs: Date.now() - startTime }, "Agent loop failed, falling back to runtime")
-
-      try {
-        let enhancedInput = input
-        try {
-          const chunks = await getContextEngine().search({ text: input.content, userId: input.userId, topK: 3 })
-          if (chunks.length > 0) {
-            const contextStr = chunks.map((c: ContextChunk) => c.content).join("\n\n")
-            enhancedInput = { ...input, content: `Context:\n${contextStr}\n\nUser: ${input.content}` }
-          }
-        } catch (err) {
-          // RAG is an enhancement, not a precondition: a search failure degrades the
-          // answer rather than failing the request. Mirrors the sibling handler above.
-          logger.debug({ err, userId: input.userId, sessionId: input.sessionId }, "context engine search failed, proceeding without context")
-        }
-
-        const result = await callAgentRuntimeWithRetry(enhancedInput)
-        const reply = result.reply
-        const isError = result.isFallback || !result.generated
-        const assistantMessage = await saveMessage(MessageRole.ASSISTANT, reply, { error: isError })
-        callbacks?.onDone({ reply, steps: [], iterations: 0, error: isError })
-        return { message: assistantMessage, reply, steps: [], iterations: 0, error: isError }
-      } catch (innerErr) {
-        const reply = "I encountered an error processing your request. Please try again."
-        const assistantMessage = await saveMessage(MessageRole.ASSISTANT, reply, { error: true })
-        callbacks?.onError(innerErr instanceof Error ? innerErr : new Error(String(innerErr)))
-        return { message: assistantMessage, reply, steps: [], iterations: 0, error: true }
-      }
+      const safe = publicInferenceError(err)
+      logger.error({ err: safe, sessionId: input.sessionId, durationMs: Date.now() - startTime }, "Agent loop failed")
+      const reply = safe.message
+      const assistantMessage = await saveMessage(MessageRole.ASSISTANT, reply, { error: true })
+      callbacks?.onError(safe)
+      return { message: assistantMessage, reply, steps: [], iterations: 0, error: true }
     }
   }
 }

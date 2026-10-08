@@ -120,7 +120,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoop
       const errorMsg = `[LLM error: ${err instanceof Error ? err.message : String(err)}]`
       onStep?.({ type: "error", content: errorMsg })
       allSteps.push({ type: "error", content: errorMsg })
-      throw new Error(errorMsg)
+      throw err
     }
 
     const response = extractTextContent(result.message.content) || ""

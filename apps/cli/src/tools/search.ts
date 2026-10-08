@@ -1,79 +1,90 @@
-import { readFileSync, existsSync } from "fs"
-import { join } from "path"
-import { registerTool, type ToolResult } from "./registry.js"
+import { registerTool, requireToolWorkspace, type ToolResult } from "./registry.js"
+
+function expandBraces(pattern: string): string[] {
+  const start = pattern.indexOf("{")
+  if (start === -1) return [pattern]
+  const end = pattern.indexOf("}", start + 1)
+  if (end === -1) return [pattern]
+  const alternatives = pattern.slice(start + 1, end).split(",")
+  return alternatives.flatMap((alternative) => expandBraces(`${pattern.slice(0, start)}${alternative}${pattern.slice(end + 1)}`))
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
+  return new RegExp(`^${escaped}$`)
+}
+
+function createIncludeMatcher(input: unknown): RegExp | undefined {
+  if (input === undefined) return undefined
+  if (typeof input !== "string" || !input) throw new Error("include must be a non-empty string")
+  const alternatives = expandBraces(input).map(globToRegExp)
+  return new RegExp(alternatives.map((alternative) => alternative.source.slice(1, -1)).join("|"))
+}
+
+function basename(filePath: string): string {
+  const separator = filePath.lastIndexOf("/")
+  return separator === -1 ? filePath : filePath.slice(separator + 1)
+}
+
+async function searchWorkspace(
+  args: Record<string, unknown>,
+  context: Parameters<typeof requireToolWorkspace>[0],
+  literal: boolean,
+): Promise<ToolResult> {
+  const workspace = requireToolWorkspace(context)
+  if (typeof args.pattern !== "string" || !args.pattern) throw new Error("pattern is required")
+  const matcher = literal ? undefined : new RegExp(args.pattern)
+  const include = createIncludeMatcher(args.include)
+  const requestedPath = args.path === undefined ? "." : args.path
+  if (typeof requestedPath !== "string" || !requestedPath) throw new Error("path must be a string")
+  const directoryPath = requestedPath === "." ? null : workspace.relativePath(requestedPath)
+  const entries = await workspace.listFiles()
+  if (directoryPath !== null && !entries.some((entry) => entry.path === directoryPath && entry.kind === "directory")) {
+    return { success: false, output: "", error: `Directory not found: ${directoryPath}` }
+  }
+
+  const prefix = directoryPath === null ? "" : `${directoryPath}/`
+  const files = entries.filter((entry) => {
+    if (entry.kind !== "file" || !entry.path.startsWith(prefix)) return false
+    return include === undefined || include.test(basename(entry.path))
+  })
+  const matches: string[] = []
+  for (const file of files) {
+    const content = await workspace.readText(file.path)
+    const lines = content.split("\n")
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index] ?? ""
+      if (literal ? line.includes(args.pattern) : matcher?.test(line)) {
+        matches.push(`${file.path}:${index + 1}: ${line}`)
+      }
+      if (matcher) matcher.lastIndex = 0
+    }
+  }
+  const shown = matches.slice(0, 100)
+  const output = shown.length === 0 ? "No matches found." : shown.join("\n")
+  return { success: true, output, data: { matches: shown, count: matches.length, truncated: matches.length > shown.length } }
+}
 
 export function registerSearchTools(): void {
   registerTool({
     name: "search_code",
-    description: "Search file contents using a regular expression pattern. Returns matching files and line numbers.",
+    description: "Search authenticated owner-workspace files with a regular expression.",
     parameters: [
-      { name: "pattern", type: "string", description: "Regex pattern to search for", required: true },
-      { name: "path", type: "string", description: "Directory to search in (defaults to current)", required: false },
-      { name: "include", type: "string", description: "File pattern to include (e.g. '*.ts', '*.{ts,tsx}')", required: false },
+      { name: "pattern", type: "string", description: "Regular expression to search for", required: true },
+      { name: "path", type: "string", description: "Owner-workspace-relative directory; defaults to the workspace root", required: false },
+      { name: "include", type: "string", description: "File glob filter such as '*.ts' or '*.{ts,tsx}'", required: false },
     ],
-    execute: async (args): Promise<ToolResult> => {
-      const searchPath = args.path || "."
-      const include = args.include ? `--include '${args.include}'` : ""
-      const { execSync } = await import("child_process")
-      try {
-        const command = `rg -n '${args.pattern.replace(/'/g, "'\\''")}' ${include} ${searchPath} 2>/dev/null || true`
-        const output = execSync(command, { encoding: "utf-8", maxBuffer: 5 * 1024 * 1024 })
-        const lines = output.trim().split("\n").filter(Boolean)
-        if (lines.length === 0) {
-          return { success: true, output: "No matches found.", data: { matches: [], count: 0 } }
-        }
-        const truncated = lines.length > 100 ? lines.slice(0, 100).join("\n") + `\n... (${lines.length - 100} more matches)` : lines.join("\n")
-        return { success: true, output: truncated, data: { matches: lines, count: lines.length } }
-      } catch {
-        return { success: true, output: "No matches found (rg not available or no matches).", data: { matches: [], count: 0 } }
-      }
-    },
+    execute: (args, context) => searchWorkspace(args, context, false),
   })
 
   registerTool({
     name: "grep_code",
-    description: "Simple text search in files (fallback when ripgrep is not available).",
+    description: "Search authenticated owner-workspace files for literal text without invoking a shell.",
     parameters: [
       { name: "pattern", type: "string", description: "Text to search for", required: true },
-      { name: "path", type: "string", description: "Directory to search", required: false },
-      { name: "include", type: "string", description: "File extension filter", required: false },
+      { name: "path", type: "string", description: "Owner-workspace-relative directory; defaults to the workspace root", required: false },
+      { name: "include", type: "string", description: "File glob filter such as '*.ts'", required: false },
     ],
-    execute: async (args): Promise<ToolResult> => {
-      const searchPath = args.path || "."
-      const { readdirSync, statSync } = await import("fs")
-      const { join } = await import("path")
-      const allFiles: string[] = []
-      function walk(dir: string, depth: number = 0): void {
-        if (depth > 4) return
-        try {
-          for (const entry of readdirSync(dir)) {
-            const full = join(dir, entry)
-            try {
-              if (statSync(full).isDirectory()) walk(full, depth + 1)
-              else allFiles.push(full.replace(searchPath + "/", ""))
-            } catch {}
-          }
-        } catch {}
-      }
-      walk(searchPath)
-      const files = allFiles.filter(f => !args.include || f.endsWith(args.include.replace("*", "")))
-      const results: string[] = []
-      for (const file of files.slice(0, 500)) {
-        try {
-          const content = readFileSync(join(searchPath, file), "utf-8")
-          const lines = content.split("\n")
-          for (let i = 0; i < lines.length; i++) {
-            if (lines[i].includes(args.pattern)) {
-              results.push(`${file}:${i + 1}: ${lines[i].trim()}`)
-            }
-          }
-        } catch {}
-      }
-      if (results.length === 0) {
-        return { success: true, output: "No matches found.", data: { matches: [], count: 0 } }
-      }
-      const truncated = results.length > 100 ? results.slice(0, 100).join("\n") + `\n... (${results.length - 100} more)` : results.join("\n")
-      return { success: true, output: truncated, data: { matches: results, count: results.length } }
-    },
+    execute: (args, context) => searchWorkspace(args, context, true),
   })
 }

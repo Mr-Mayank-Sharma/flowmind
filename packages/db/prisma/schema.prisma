@@ -104,6 +104,25 @@ enum MarketplacePayloadState {
   NONE
 }
 
+enum ToolSessionStatus {
+  ACTIVE
+  CLOSED
+  EXPIRED
+}
+
+enum ToolMutationLeaseStatus {
+  ACTIVE
+  RELEASED
+  EXPIRED
+}
+
+enum ToolMutationJournalStatus {
+  OPEN
+  COMMITTED
+  ROLLED_BACK
+  FAILED
+}
+
 model User {
   id           String    @id @default(cuid())
   email        String    @unique
@@ -124,17 +143,29 @@ model User {
 
   mfaSecret             String?
   mfaEnabled            Boolean   @default(false)
+  mfaPendingSecret      String?
+  mfaPendingExpiresAt   DateTime?
+  mfaLastStep           Int?
+  mfaFailedAttempts     Int       @default(0)
+  mfaLockedUntil        DateTime?
   webauthnChallenge     String?
   webauthnCredentials   Json?
   passwordResetToken    String?
   passwordResetExpiresAt DateTime?
+  authVersion           Int       @default(0)
 
   sessions     Session[]
+  authSessions AuthSession[]
+  mfaChallenges MfaChallenge[]
+  mfaRecoveryCodes MfaRecoveryCode[]
+  webauthnChallenges WebAuthnChallenge[]
+  webauthnCredentialRecords WebAuthnCredential[]
   skills       Skill[]
   memories     Memory[]
   apiKeys      ApiKey[]
   pipelines    Pipeline[]
   accounts     Account[]
+  samlIdentities SamlIdentity[]
   frameworks   FrameworkConfig[]
   reviews         FlowReview[]
   skillReviews    SkillReview[]
@@ -148,11 +179,123 @@ model User {
   knowledgeBases   KnowledgeBase[]
   providerCredentials ProviderCredential[]
   mcpServers          McpServer[]
+  toolSessions        ToolSession[]
+  toolPermissionPolicy ToolPermissionPolicy?
+  toolMutationLeases  ToolMutationLease[]
+  toolMutationJournals ToolMutationJournal[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@map("users")
+}
+
+model AuthSession {
+  id            String   @id @default(uuid())
+  userId        String
+  authVersion   Int
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  createdAt     DateTime @default(now())
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokens AuthRefreshToken[]
+  oauthAttempts OAuthAttempt[]
+  providerMfaEnrollments ProviderMfaEnrollment[]
+  samlAttempts SamlAttempt[]
+  webauthnChallenges WebAuthnChallenge[]
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("auth_sessions")
+}
+
+model MfaChallenge {
+  id          String    @id @default(uuid())
+  userId      String
+  tokenHash   String    @unique
+  authVersion Int
+  attempts    Int       @default(0)
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdAt   DateTime  @default(now())
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("mfa_challenges")
+}
+
+model MfaRecoveryCode {
+  id        String    @id @default(uuid())
+  userId    String
+  codeHash  String    @unique
+  usedAt    DateTime?
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("mfa_recovery_codes")
+}
+
+enum WebAuthnChallengePurpose {
+  registration
+  authentication
+}
+
+model WebAuthnChallenge {
+  id        String                  @id @default(uuid())
+  userId    String?
+  purpose   WebAuthnChallengePurpose
+  challenge String                  @unique
+  bindingHash String
+  origin    String
+  rpId      String
+  sessionId String?
+  authVersion Int?
+  accountId String?
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime                @default(now())
+  user      User?                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session   AuthSession?            @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  account   Account?                @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@index([expiresAt])
+  @@index([sessionId])
+  @@index([accountId])
+  @@map("webauthn_challenges")
+}
+
+model WebAuthnCredential {
+  id                 String   @id @default(uuid())
+  userId             String
+  credentialId       String   @unique
+  userHandle         String
+  rpId               String
+  publicKey          Bytes
+  counter            BigInt   @default(0)
+  transports         String[]
+  credentialDeviceType String?
+  credentialBackedUp Boolean  @default(false)
+  lastUsedAt         DateTime?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("webauthn_credentials")
+}
+
+model AuthRefreshToken {
+  id        String      @id @default(uuid())
+  sessionId String
+  tokenHash String      @unique
+  usedAt    DateTime?
+  createdAt DateTime    @default(now())
+  session   AuthSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@map("auth_refresh_tokens")
 }
 
 model ProviderCredential {
@@ -163,7 +306,7 @@ model ProviderCredential {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  user User @relation(fields: [userId], references: [id])
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, provider])
   @@index([userId])
@@ -186,6 +329,8 @@ model Org {
   listings     MarketplaceListing[]
   groups       HostGroup[]
   hostClients  HostClient[]
+  samlIdentities SamlIdentity[]
+  samlAttempts SamlAttempt[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -204,6 +349,57 @@ model OrgMember {
 
   @@unique([orgId, userId])
   @@map("org_members")
+}
+
+enum SamlAttemptPurpose {
+  login
+  link
+}
+
+model SamlIdentity {
+  id              String   @id @default(uuid())
+  orgId           String
+  userId          String
+  identityHash    String
+  issuer          String
+  nameId          String
+  nameIdFormat    String
+  nameQualifier   String
+  spNameQualifier String
+  verifiedAt      DateTime @default(now())
+  createdAt       DateTime @default(now())
+  org             Org      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, identityHash])
+  @@index([userId])
+  @@map("saml_identities")
+}
+
+model SamlAttempt {
+  id                  String             @id @default(uuid())
+  orgId               String
+  requestId           String             @unique
+  stateHash           String             @unique
+  bindingHash         String
+  configHash          String
+  acsUrl              String
+  purpose             SamlAttemptPurpose @default(login)
+  sessionId           String?
+  authVersion         Int?
+  handoffHash         String?            @unique
+  responseCiphertext  String?
+  handoffExpiresAt    DateTime?
+  expiresAt           DateTime
+  usedAt              DateTime?
+  createdAt           DateTime           @default(now())
+  org                 Org                @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  session             AuthSession?       @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([orgId])
+  @@index([sessionId])
+  @@map("saml_attempts")
 }
 
 model HostGroup {
@@ -298,11 +494,73 @@ model Account {
   scope             String?
   idToken           String?
   sessionState      String?
+  verifiedAt        DateTime?
+  oauthAttempts     OAuthAttempt[]
+  providerMfaEnrollments ProviderMfaEnrollment[]
+  webauthnChallenges WebAuthnChallenge[]
 
   user User @relation(fields: [userId], references: [id])
 
   @@unique([provider, providerAccountId])
   @@map("accounts")
+}
+
+enum OAuthAttemptPurpose {
+  login
+  link
+  security
+}
+
+enum OAuthSecurityAction {
+  mfa_enroll
+  mfa_disable
+  link_google
+  link_github
+  passkey_enroll
+  passkey_remove
+}
+
+model OAuthAttempt {
+  id          String   @id @default(uuid())
+  stateHash   String   @unique
+  bindingHash String
+  provider    String
+  purpose     OAuthAttemptPurpose @default(login)
+  sessionId   String?
+  authVersion Int?
+  accountId   String?
+  securityAction OAuthSecurityAction?
+  targetCredentialId String?
+  account     Account? @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  session     AuthSession? @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  redirectUri String
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdAt   DateTime @default(now())
+
+  @@index([expiresAt])
+  @@index([sessionId])
+  @@index([accountId])
+  @@map("oauth_attempts")
+}
+
+model ProviderMfaEnrollment {
+  id          String @id @default(uuid())
+  sessionId   String
+  accountId   String
+  authVersion Int
+  tokenHash   String @unique
+  secret      String
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdAt   DateTime @default(now())
+  session     AuthSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  account     Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([accountId])
+  @@index([expiresAt])
+  @@map("provider_mfa_enrollments")
 }
 
 model Session {
@@ -321,6 +579,96 @@ model Session {
 
   @@index([userId])
   @@map("sessions")
+}
+
+model ToolSession {
+  id        String            @id @default(uuid())
+  ownerId   String
+  status    ToolSessionStatus @default(ACTIVE)
+  expiresAt DateTime
+  closedAt  DateTime?
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  events ToolSessionEvent[]
+  mutationLeases ToolMutationLease[]
+  mutationJournals ToolMutationJournal[]
+
+  @@index([ownerId, status])
+  @@index([expiresAt])
+  @@map("tool_sessions")
+}
+
+model ToolSessionEvent {
+  id        Int        @id @default(autoincrement())
+  sessionId String
+  type      String
+  data      Json
+  createdAt DateTime   @default(now())
+
+  session ToolSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, id])
+  @@map("tool_session_events")
+}
+
+model ToolPermissionPolicy {
+  id        String   @id @default(uuid())
+  ownerId   String   @unique
+  version   Int      @default(1)
+  rules     Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@map("tool_permission_policies")
+}
+
+model ToolMutationLease {
+  id         String                   @id @default(uuid())
+  ownerId    String
+  sessionId  String
+  scope      String
+  status     ToolMutationLeaseStatus  @default(RELEASED)
+  expiresAt  DateTime
+  releasedAt DateTime?
+  createdAt  DateTime                 @default(now())
+  updatedAt  DateTime                 @updatedAt
+
+  owner   User        @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  session ToolSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  journals ToolMutationJournal[]
+
+  @@unique([ownerId, scope])
+  @@index([ownerId, status])
+  @@index([expiresAt])
+  @@map("tool_mutation_leases")
+}
+
+model ToolMutationJournal {
+  id          String                    @id @default(uuid())
+  ownerId     String
+  sessionId   String
+  leaseId     String
+  path        String
+  status      ToolMutationJournalStatus @default(OPEN)
+  existed     Boolean
+  beforeBytes Bytes?
+  beforeHash  String?
+  afterHash   String?
+  error       String?
+  createdAt   DateTime                  @default(now())
+  updatedAt   DateTime                  @updatedAt
+
+  owner   User              @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  session ToolSession       @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  lease   ToolMutationLease @relation(fields: [leaseId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, status])
+  @@index([leaseId])
+  @@map("tool_mutation_journals")
 }
 
 model Message {

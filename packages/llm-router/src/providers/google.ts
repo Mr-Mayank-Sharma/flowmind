@@ -1,4 +1,6 @@
-import type { ProviderFacade, CompletionRequest, CompletionResult, CompletionChunk, StreamCallbacks, Message, ToolCall, Usage } from "../types"
+import type { ProviderFacade, CompletionRequest, CompletionResult, StreamCallbacks, Message, ToolCall, Usage } from "../types"
+import { InferenceProviderError } from "../errors"
+import { parseProviderData, providerEvents, protectProvider, readProviderData } from "./response"
 
 interface GoogleRequest {
   contents: Array<{
@@ -28,6 +30,7 @@ interface GoogleRequest {
 }
 
 interface GoogleResponse {
+  usageMetadata?: { promptTokenCount: number; candidatesTokenCount: number; totalTokenCount: number }
   candidates: Array<{
     content: {
       role: string
@@ -46,6 +49,7 @@ interface GoogleResponse {
 }
 
 interface GoogleStreamChunk {
+  usageMetadata?: { promptTokenCount: number; candidatesTokenCount: number; totalTokenCount: number }
   candidates: Array<{
     content: {
       role: string
@@ -138,8 +142,7 @@ export function createGoogleProvider(apiKey?: string): ProviderFacade {
   const baseUrl = "https://generativelanguage.googleapis.com/v1beta"
 
   function buildUrl(model: string, stream: boolean): string {
-    const key = apiKey ?? ""
-    return `${baseUrl}/models/${model}:${stream ? "streamGenerateContent" : "generateContent"}?alt=sse&key=${key}`
+    return `${baseUrl}/models/${encodeURIComponent(model)}:${stream ? "streamGenerateContent?alt=sse" : "generateContent"}`
   }
 
   async function complete(req: CompletionRequest): Promise<CompletionResult> {
@@ -153,18 +156,14 @@ export function createGoogleProvider(apiKey?: string): ProviderFacade {
 
     const res = await fetch(buildUrl(model, false), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey ?? "" },
       body: JSON.stringify(googleReq),
+      signal: req.signal,
     })
 
-    if (!res.ok) {
-      const text = await res.text()
-      throw new Error(`Google API error ${res.status}: ${text}`)
-    }
-
-    const data = (await res.json()) as GoogleResponse
-    const candidate = data.candidates[0]
-    if (!candidate) throw new Error("No candidates in response")
+    const data = await readProviderData<GoogleResponse>(res)
+    const candidate = data.candidates?.[0]
+    if (!candidate?.finishReason) throw new InferenceProviderError("UPSTREAM_ERROR")
 
     const textParts: string[] = []
     let toolCalls: ToolCall[] | undefined
@@ -184,10 +183,11 @@ export function createGoogleProvider(apiKey?: string): ProviderFacade {
     const message: Message = { role: "assistant", content: textParts.join("") }
     if (toolCalls) message.tool_calls = toolCalls
 
+    const counts = data.usageMetadata ?? candidate.usageMetadata
     const usage: Usage = {
-      prompt_tokens: data.candidates[0]?.usageMetadata?.promptTokenCount ?? 0,
-      completion_tokens: data.candidates[0]?.usageMetadata?.candidatesTokenCount ?? 0,
-      total_tokens: data.candidates[0]?.usageMetadata?.totalTokenCount ?? 0,
+      prompt_tokens: counts?.promptTokenCount ?? 0,
+      completion_tokens: counts?.candidatesTokenCount ?? 0,
+      total_tokens: counts?.totalTokenCount ?? 0,
     }
 
     return { message, finish_reason: mapFinishReason(candidate.finishReason), usage, model, provider: "google" }
@@ -204,73 +204,40 @@ export function createGoogleProvider(apiKey?: string): ProviderFacade {
 
     const res = await fetch(buildUrl(model, true), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey ?? "" },
       body: JSON.stringify(googleReq),
+      signal: req.signal,
     })
 
-    if (!res.ok) {
-      const text = await res.text()
-      const err = new Error(`Google API error ${res.status}: ${text}`)
-      callbacks.onError?.(err)
-      throw err
-    }
-
-    const reader = res.body?.getReader()
-    if (!reader) throw new Error("No response body")
-
-    const decoder = new TextDecoder()
-    let buffer = ""
     let fullContent = ""
     const collectedToolCalls: Array<{ name?: string; args?: string }> = []
     let finishReason = "stop"
     let finalUsage: Usage | undefined
+    let finished = false
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split("\n")
-        buffer = lines.pop() ?? ""
-
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed || !trimmed.startsWith("data: ")) continue
-          const data = trimmed.slice(6)
-          if (data === "[DONE]") continue
-
-          try {
-            const parsed = JSON.parse(data) as GoogleStreamChunk
-            for (const candidate of parsed.candidates ?? []) {
-              for (const part of candidate.content?.parts ?? []) {
-                if (part.text) {
-                  fullContent += part.text
-                  callbacks.onChunk?.({ delta: { content: part.text }, model, provider: "google" })
-                }
-                if (part.functionCall) {
-                  collectedToolCalls.push({ name: part.functionCall.name, args: JSON.stringify(part.functionCall.args) })
-                  callbacks.onChunk?.({ delta: { tool_calls: [{ id: `fc_${part.functionCall.name}`, type: "function", function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args) } }] }, model, provider: "google" })
-                }
-              }
-              if (candidate.finishReason) finishReason = mapFinishReason(candidate.finishReason)
-              if (candidate.usageMetadata) {
-                finalUsage = {
-                  prompt_tokens: candidate.usageMetadata.promptTokenCount,
-                  completion_tokens: candidate.usageMetadata.candidatesTokenCount,
-                  total_tokens: candidate.usageMetadata.totalTokenCount,
-                }
-              }
-            }
-          } catch {}
+    for await (const data of providerEvents(res, req.signal)) {
+      const parsed = parseProviderData<GoogleStreamChunk>(data)
+      if (!Array.isArray(parsed.candidates)) throw new InferenceProviderError("UPSTREAM_ERROR")
+      const candidate = parsed.candidates[0]
+      for (const part of candidate?.content?.parts ?? []) {
+        if (part.text) {
+          fullContent += part.text
+          callbacks.onChunk?.({ delta: { content: part.text }, model, provider: "google" })
+        }
+        if (part.functionCall) {
+          if (collectedToolCalls.length >= 32) throw new InferenceProviderError("UPSTREAM_ERROR")
+          collectedToolCalls.push({ name: part.functionCall.name, args: JSON.stringify(part.functionCall.args) })
+          callbacks.onChunk?.({ delta: { tool_calls: [{ id: `fc_${part.functionCall.name}`, type: "function", function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args) } }] }, model, provider: "google" })
         }
       }
-    } catch (e) {
-      const err = e instanceof Error ? e : new Error(String(e))
-      callbacks.onError?.(err)
-      throw err
+      if (candidate?.finishReason) { finished = true; finishReason = mapFinishReason(candidate.finishReason) }
+      const counts = parsed.usageMetadata ?? candidate?.usageMetadata
+      if (counts) {
+        finalUsage = { prompt_tokens: counts.promptTokenCount, completion_tokens: counts.candidatesTokenCount, total_tokens: counts.totalTokenCount }
+      }
+      if (finished) break
     }
-
+    if (!finished) throw new InferenceProviderError("UPSTREAM_ERROR")
     const toolCalls: ToolCall[] = collectedToolCalls.map((tc) => ({
       id: `fc_${tc.name}`,
       type: "function" as const,
@@ -288,9 +255,8 @@ export function createGoogleProvider(apiKey?: string): ProviderFacade {
       provider: "google",
     }
 
-    callbacks.onDone?.(result)
     return result
   }
 
-  return { id: "google", baseUrl, complete, stream }
+  return protectProvider({ id: "google", baseUrl, complete, stream })
 }

@@ -1,13 +1,16 @@
-import type { PipelineGraph, PipelineNode, ExecutionContext, RunResult, CredentialResolver, SubPipelineRunner, NodeOutput, WorkflowSettings, BinaryDataEntry, NodeStatusCallback, LLMProvider, RAGSearchFn, ApprovalRequester, ApprovalDecision, PipelineEdge } from "./types"
+import { ExecutionContextError, validateAuthenticatedOwnerContext, type AuthenticatedOwnerContext, type PipelineGraph, type PipelineNode, type ExecutionContext, type RunResult, type CredentialResolver, type SubPipelineRunner, type NodeOutput, type WorkflowSettings, type BinaryDataEntry, type NodeStatusCallback, type LLMProvider, type MediaProvider, type RAGSearchFn, type ApprovalRequester, type ApprovalDecision, type PipelineEdge, type PipelineWorkspaceCapability } from "./types"
 import { buildExecutionPlan, getDirectPredecessors, getDownstreamNodes, validateGraph } from "./graph"
 import { executeNode, getRunner } from "./runners"
 import { providerRegistry } from "@flowmind/provider-registry"
 
 export interface EngineOptions {
+  ownerContext?: AuthenticatedOwnerContext
+  pipelineWorkspace?: PipelineWorkspaceCapability
   credentialResolver?: CredentialResolver
   subPipelineRunner?: SubPipelineRunner
   onNodeStatus?: NodeStatusCallback
   llm?: LLMProvider
+  media?: MediaProvider
   ragSearch?: RAGSearchFn
   requestApproval?: ApprovalRequester
   approvalOverrides?: Record<string, ApprovalDecision>
@@ -43,10 +46,13 @@ interface NodeProcessResult {
 }
 
 export class PipelineEngine {
+  private ownerContext?: AuthenticatedOwnerContext
+  private pipelineWorkspace?: PipelineWorkspaceCapability
   private credentialResolver?: CredentialResolver
   private subPipelineRunner?: SubPipelineRunner
   private onNodeStatus?: NodeStatusCallback
   private llm?: LLMProvider
+  private media?: MediaProvider
   private ragSearch?: RAGSearchFn
   private requestApproval?: ApprovalRequester
   private approvalOverrides?: Record<string, ApprovalDecision>
@@ -55,10 +61,13 @@ export class PipelineEngine {
   private initialVariables?: Record<string, unknown>
 
   constructor(options: EngineOptions = {}) {
+    this.ownerContext = options.ownerContext
+    this.pipelineWorkspace = options.pipelineWorkspace
     this.credentialResolver = options.credentialResolver
     this.subPipelineRunner = options.subPipelineRunner
     this.onNodeStatus = options.onNodeStatus
     this.llm = options.llm
+    this.media = options.media
     this.ragSearch = options.ragSearch
     this.requestApproval = options.requestApproval
     this.approvalOverrides = options.approvalOverrides
@@ -76,6 +85,7 @@ export class PipelineEngine {
     signal?: AbortSignal,
   ): Promise<RunResult> {
     const startTime = Date.now()
+    const outputs = new Map<string, NodeOutput>()
     const finish = (status: RunResult["status"], error?: string): RunResult => ({
       runId,
       status,
@@ -86,13 +96,24 @@ export class PipelineEngine {
       durationMs: Date.now() - startTime,
     })
 
+    let ownerContext: AuthenticatedOwnerContext
+    try {
+      ownerContext = validateAuthenticatedOwnerContext(this.ownerContext)
+    } catch (error) {
+      const message = error instanceof ExecutionContextError ? error.message : "Pipeline execution requires an authenticated owner-bound context"
+      return finish("error", message)
+    }
+
+    if (this.pipelineWorkspace && this.pipelineWorkspace.ownerId !== ownerContext.ownerId) {
+      return finish("error", "Pipeline workspace capability does not belong to the authenticated owner")
+    }
+
     const errors = validateGraph(graph)
     if (errors.length > 0) {
       return finish("error", `Graph validation failed: ${errors.join("; ")}`)
     }
 
     const plan = buildExecutionPlan(graph)
-    const outputs = new Map<string, NodeOutput>()
 
     // Resume support: preload the outputs captured from the paused run so
     // downstream nodes can read predecessors that were already executed.
@@ -108,6 +129,8 @@ export class PipelineEngine {
     const context: ExecutionContext = {
       runId,
       pipelineId,
+      ownerContext,
+      pipelineWorkspace: this.pipelineWorkspace,
       graph,
       settings,
       input,
@@ -120,6 +143,7 @@ export class PipelineEngine {
       credentialResolver: this.credentialResolver,
       subPipelineRunner: this.subPipelineRunner,
       llm: this.llm,
+      media: this.media,
       ragSearch: this.ragSearch,
       requestApproval: this.requestApproval,
       approvalOverrides: this.approvalOverrides,
@@ -411,12 +435,40 @@ export class PipelineEngine {
     const node = graph.nodes.find((n) => n.id === nodeId)
     if (!node) throw new Error(`Node ${nodeId} not found in graph`)
 
+    let ownerContext: AuthenticatedOwnerContext
+    try {
+      ownerContext = validateAuthenticatedOwnerContext(this.ownerContext)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Pipeline execution requires an authenticated owner-bound context"
+      return {
+        nodeId: node.id,
+        nodeType: node.type,
+        output: { error: message },
+        error: message,
+        durationMs: 0,
+        timestamp: Date.now(),
+      }
+    }
+
+    if (this.pipelineWorkspace && this.pipelineWorkspace.ownerId !== ownerContext.ownerId) {
+      return {
+        nodeId: node.id,
+        nodeType: node.type,
+        output: { error: "Pipeline workspace capability does not belong to the authenticated owner" },
+        error: "Pipeline workspace capability does not belong to the authenticated owner",
+        durationMs: 0,
+        timestamp: Date.now(),
+      }
+    }
+
     const outputs = new Map<string, NodeOutput>()
     const abortSignal = signal ?? new AbortController().signal
 
     const context: ExecutionContext = {
       runId,
       pipelineId,
+      ownerContext,
+      pipelineWorkspace: this.pipelineWorkspace,
       graph,
       input,
       outputs,
@@ -428,6 +480,7 @@ export class PipelineEngine {
       credentialResolver: this.credentialResolver,
       subPipelineRunner: this.subPipelineRunner,
       llm: this.llm,
+      media: this.media,
       ragSearch: this.ragSearch,
       requestApproval: this.requestApproval,
       approvalOverrides: this.approvalOverrides,

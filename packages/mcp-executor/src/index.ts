@@ -3,7 +3,8 @@ import crypto from "crypto"
 import { prisma } from "@flowmind/db"
 import type { McpServerConfig } from "./types"
 import { McpConnectionPool, mcpErrorMessage } from "./mcp-client"
-import { assertSafeReadOnlySql } from "@flowmind/pipeline-engine"
+import type { MediaProvider } from "@flowmind/pipeline-engine"
+import { TenantWorkspace, WorkspaceError, type RelativePath } from "@flowmind/workspace"
 
 export * from "./types"
 export * from "./network-guard"
@@ -95,17 +96,16 @@ export type BuiltInTool = {
 const toolInputSchemas: Record<string, z.ZodTypeAny> = {
   "flowmind.files.read": z.object({
     path: z.string(),
-    encoding: z.string().optional(),
-  }),
+    encoding: z.enum(["utf-8", "utf8"]).optional(),
+  }).strict(),
   "flowmind.files.write": z.object({
     path: z.string(),
     content: z.string(),
-    encoding: z.string().optional(),
-  }),
+    encoding: z.enum(["utf-8", "utf8"]).optional(),
+  }).strict(),
   "flowmind.files.search": z.object({
     query: z.string(),
-    rootPath: z.string().optional(),
-  }),
+  }).strict(),
   "flowmind.code.execute": z.object({
     language: z.enum(["python", "javascript", "typescript", "bash"]),
     code: z.string(),
@@ -197,14 +197,14 @@ export const BUILT_IN_TOOLS: BuiltInTool[] = [
   { name: "flowmind.files.read", category: "Filesystem", description: "Read files from user's workspace", inputSchema: toolInputSchemas["flowmind.files.read"]!, outputSchema: z.string(), implemented: true },
   { name: "flowmind.files.write", category: "Filesystem", description: "Write and create files", inputSchema: toolInputSchemas["flowmind.files.write"]!, outputSchema: z.object({ path: z.string(), size: z.number() }), implemented: true },
   { name: "flowmind.files.search", category: "Filesystem", description: "Full-text search across workspace", inputSchema: toolInputSchemas["flowmind.files.search"]!, outputSchema: z.array(z.object({ path: z.string(), snippet: z.string() })), implemented: true },
-  { name: "flowmind.code.execute", category: "Code", description: "Run code in sandboxed Docker container", inputSchema: toolInputSchemas["flowmind.code.execute"]!, outputSchema: z.object({ stdout: z.string(), stderr: z.string(), exitCode: z.number() }), implemented: true },
-  { name: "flowmind.code.lint", category: "Code", description: "Lint and format code with language-specific tools", inputSchema: toolInputSchemas["flowmind.code.lint"]!, outputSchema: z.array(z.object({ line: z.number(), column: z.number(), message: z.string(), severity: z.string() })), implemented: true },
-  { name: "flowmind.git.diff", category: "Git", description: "Show git diff for a repository", inputSchema: toolInputSchemas["flowmind.git.diff"]!, outputSchema: z.string(), implemented: true },
-  { name: "flowmind.git.commit", category: "Git", description: "Commit staged changes with a message", inputSchema: toolInputSchemas["flowmind.git.commit"]!, outputSchema: z.object({ commitHash: z.string() }), implemented: true },
+  { name: "flowmind.code.execute", category: "Code", description: "Unavailable until a verified bounded worker is configured", inputSchema: toolInputSchemas["flowmind.code.execute"]!, outputSchema: z.object({ stdout: z.string(), stderr: z.string(), exitCode: z.number() }), implemented: false },
+  { name: "flowmind.code.lint", category: "Code", description: "Unavailable until a verified bounded code-analysis capability is configured", inputSchema: toolInputSchemas["flowmind.code.lint"]!, outputSchema: z.array(z.object({ line: z.number(), column: z.number(), message: z.string(), severity: z.string() })), implemented: false },
+  { name: "flowmind.git.diff", category: "Git", description: "Unavailable until a bounded tenant repository capability is configured", inputSchema: toolInputSchemas["flowmind.git.diff"]!, outputSchema: z.string(), implemented: false },
+  { name: "flowmind.git.commit", category: "Git", description: "Unavailable until a bounded tenant repository capability is configured", inputSchema: toolInputSchemas["flowmind.git.commit"]!, outputSchema: z.object({ commitHash: z.string() }), implemented: false },
   { name: "flowmind.git.pr", category: "Git", description: "Create a pull request on GitHub/GitLab", inputSchema: toolInputSchemas["flowmind.git.pr"]!, outputSchema: z.object({ url: z.string().url(), number: z.number() }), implemented: true },
   { name: "flowmind.web.fetch", category: "Web", description: "Fetch and parse web page content", inputSchema: toolInputSchemas["flowmind.web.fetch"]!, outputSchema: z.object({ status: z.number(), body: z.string(), headers: z.record(z.string()) }), implemented: true },
   { name: "flowmind.web.search", category: "Web", description: "Search the web (self-hosted Searxng)", inputSchema: toolInputSchemas["flowmind.web.search"]!, outputSchema: z.array(z.object({ title: z.string(), url: z.string(), snippet: z.string() })), implemented: true },
-  { name: "flowmind.db.query", category: "Database", description: "Execute SQL query on connected databases", inputSchema: toolInputSchemas["flowmind.db.query"]!, outputSchema: z.array(z.record(z.unknown())), implemented: true },
+  { name: "flowmind.db.query", category: "Database", description: "Unavailable until a tenant-owned database capability is configured", inputSchema: toolInputSchemas["flowmind.db.query"]!, outputSchema: z.array(z.record(z.unknown())), implemented: false },
   { name: "flowmind.email.send", category: "Communication", description: "Send email via SMTP (env-configured or per-user 'smtp' provider credential in pipelines)", inputSchema: toolInputSchemas["flowmind.email.send"]!, outputSchema: z.object({ messageId: z.string() }), implemented: true },
   { name: "flowmind.slack.message", category: "Communication", description: "Post message to Slack channel", inputSchema: toolInputSchemas["flowmind.slack.message"]!, outputSchema: z.object({ ts: z.string(), channel: z.string() }), implemented: true },
   { name: "flowmind.github.issue", category: "Project", description: "Create or update GitHub issue", inputSchema: toolInputSchemas["flowmind.github.issue"]!, outputSchema: z.object({ id: z.number(), url: z.string(), number: z.number() }), implemented: true },
@@ -212,8 +212,8 @@ export const BUILT_IN_TOOLS: BuiltInTool[] = [
   { name: "flowmind.memory.search", category: "AI", description: "Search agent memories via vector + FTS", inputSchema: toolInputSchemas["flowmind.memory.search"]!, outputSchema: z.array(z.object({ id: z.string(), content: z.string(), score: z.number() })), implemented: true },
   { name: "flowmind.skill.run", category: "AI", description: "Execute a stored FlowMind skill", inputSchema: toolInputSchemas["flowmind.skill.run"]!, outputSchema: z.unknown(), implemented: true },
   { name: "flowmind.pipeline.trigger", category: "AI", description: "Trigger a workflow pipeline by ID", inputSchema: toolInputSchemas["flowmind.pipeline.trigger"]!, outputSchema: z.object({ runId: z.string(), status: z.string() }), implemented: true },
-  { name: "flowmind.image.generate", category: "Media", description: "Generate image (local Stable Diffusion or API)", inputSchema: toolInputSchemas["flowmind.image.generate"]!, outputSchema: z.object({ url: z.string(), format: z.string() }), implemented: true },
-  { name: "flowmind.audio.transcribe", category: "Media", description: "Transcribe audio file (local Whisper)", inputSchema: toolInputSchemas["flowmind.audio.transcribe"]!, outputSchema: z.object({ text: z.string(), segments: z.array(z.unknown()) }), implemented: true },
+  { name: "flowmind.image.generate", category: "Media", description: "Generate an image with owner-scoped Hugging Face inference", inputSchema: toolInputSchemas["flowmind.image.generate"]!, outputSchema: z.object({ url: z.string(), format: z.string() }), implemented: true },
+  { name: "flowmind.audio.transcribe", category: "Media", description: "Unavailable until a bounded tenant attachment capability is configured", inputSchema: toolInputSchemas["flowmind.audio.transcribe"]!, outputSchema: z.object({ text: z.string(), segments: z.array(z.unknown()) }), implemented: false },
 ]
 
 export class McpServerRegistry {
@@ -258,10 +258,12 @@ export class McpServerRegistry {
 // McpConnectionState and McpConnectionPool are re-exported from "./mcp-client" above.
 
 export class McpToolRouter {
-  private toolServerMap: Map<string, string> = new Map()
+  private toolServerMap: Map<string, Set<string>> = new Map()
 
   register(toolName: string, serverId: string): void {
-    this.toolServerMap.set(toolName, serverId)
+    const serverIds = this.toolServerMap.get(toolName) ?? new Set<string>()
+    serverIds.add(serverId)
+    this.toolServerMap.set(toolName, serverIds)
   }
 
   unregister(toolName: string): void {
@@ -269,13 +271,22 @@ export class McpToolRouter {
   }
 
   unregisterServer(serverId: string): void {
-    for (const [toolName, id] of this.toolServerMap) {
-      if (id === serverId) this.toolServerMap.delete(toolName)
+    for (const [toolName, serverIds] of this.toolServerMap) {
+      serverIds.delete(serverId)
+      if (serverIds.size === 0) this.toolServerMap.delete(toolName)
     }
   }
 
-  resolve(toolName: string): string | undefined {
-    return this.toolServerMap.get(toolName)
+  listServerIds(toolName: string): string[] {
+    return Array.from(this.toolServerMap.get(toolName) ?? [])
+  }
+
+  resolve(toolName: string, serverId?: string): string | undefined {
+    const serverIds = this.toolServerMap.get(toolName)
+    if (!serverIds) return undefined
+    if (serverId) return serverIds.has(serverId) ? serverId : undefined
+    if (serverIds.size !== 1) return undefined
+    return serverIds.values().next().value as string | undefined
   }
 
   validate(tool: BuiltInTool, args: unknown): { success: boolean; data?: unknown; error?: string } {
@@ -294,6 +305,7 @@ export type TokenStore = {
 }
 
 export type McpExecutorContext = {
+  workspace?: TenantWorkspace
   contextEngine?: {
     search(query: { text: string; userId: string; topK?: number; filters?: Record<string, unknown> }): Promise<Array<{ id: string; content: string; score: number; metadata: Record<string, unknown> }>>
   }
@@ -301,6 +313,45 @@ export type McpExecutorContext = {
     execute(skillId: string, context: { userId: string; input: string; sessionId?: string }): Promise<{ output: string; success: boolean; durationMs: number }>
   }
   triggerPipeline?: (args: { pipelineId: string; input?: Record<string, unknown>; userId: string }) => Promise<{ runId: string; status: string }>
+  mediaProvider?: (userId: string) => MediaProvider
+}
+
+export type McpExecutionCapabilities = {
+  readonly workspace?: TenantWorkspace
+  readonly externalServerId?: string
+  readonly ownerContext?: McpAuthenticatedOwnerContext
+}
+
+export type McpAuthenticatedOwnerContext = {
+  readonly ownerId: string
+  readonly resolveServer: (serverId: string) => Promise<McpServerConfig | null>
+}
+
+const WORKSPACE_FILE_TOOLS = new Set([
+  "flowmind.files.read",
+  "flowmind.files.write",
+  "flowmind.files.search",
+])
+
+export function requiresMcpWorkspace(toolName: string): boolean {
+  return WORKSPACE_FILE_TOOLS.has(toolName)
+}
+
+function requireOwnerWorkspace(userId: string, workspace: TenantWorkspace | undefined): TenantWorkspace {
+  if (!(workspace instanceof TenantWorkspace)) {
+    throw new WorkspaceError("CONFINEMENT_UNAVAILABLE", "MCP file operation requires an owner-bound workspace capability")
+  }
+  if (workspace.ownerId !== userId) {
+    throw new WorkspaceError("INVALID_OWNER", "MCP workspace does not belong to the execution owner")
+  }
+  return workspace
+}
+
+function rejectUnboundedTool(toolName: string): never {
+  throw new WorkspaceError(
+    "CONFINEMENT_UNAVAILABLE",
+    `Tool ${toolName} is unavailable without a verified bounded execution capability`,
+  )
 }
 
 // In-memory store for pending OAuth sessions (short-lived, lost on restart)
@@ -343,10 +394,11 @@ export class McpExecutor {
     toolName: string,
     args: unknown,
     userId: string,
+    capabilities: McpExecutionCapabilities = {},
   ): Promise<{ success: boolean; data?: unknown; error?: string }> {
     const tool = this.registry.getBuiltInTool(toolName)
     if (!tool) {
-      return this.executeExternalTool(toolName, args, userId)
+      return this.executeExternalTool(toolName, args, userId, capabilities)
     }
 
     const validation = this.toolRouter.validate(tool, args)
@@ -355,7 +407,7 @@ export class McpExecutor {
     }
 
     try {
-      const result = await this.runBuiltInTool(toolName, validation.data!, userId)
+      const result = await this.runBuiltInTool(toolName, validation.data!, userId, capabilities.workspace ?? this.context.workspace)
       return { success: true, data: result }
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) }
@@ -558,28 +610,30 @@ export class McpExecutor {
     return { messageId: String(info.messageId) }
   }
 
-  private async runBuiltInTool(toolName: string, args: any, userId: string): Promise<unknown> {
+  private async runBuiltInTool(toolName: string, args: any, userId: string, workspace?: TenantWorkspace): Promise<unknown> {
     switch (toolName) {
       case "flowmind.files.read": {
-        const fs = await import("fs/promises")
-        const content = await fs.readFile(args.path, args.encoding ?? "utf-8")
-        return { content, path: args.path, size: content.length }
+        const ownerWorkspace = requireOwnerWorkspace(userId, workspace)
+        const relativePath: RelativePath = ownerWorkspace.relativePath(args.path)
+        const content = await ownerWorkspace.readText(relativePath)
+        return { content, path: relativePath, size: content.length }
       }
       case "flowmind.files.write": {
-        const fs = await import("fs/promises")
-        await fs.writeFile(args.path, args.content, args.encoding ?? "utf-8")
-        return { written: true, path: args.path, size: args.content.length }
+        const ownerWorkspace = requireOwnerWorkspace(userId, workspace)
+        const relativePath: RelativePath = ownerWorkspace.relativePath(args.path)
+        await ownerWorkspace.writeFile(relativePath, args.content)
+        return { written: true, path: relativePath, size: args.content.length }
       }
       case "flowmind.files.search": {
-        const { execFileSync } = await import("child_process")
-        const root = args.rootPath ?? "."
-        try {
-          const result = execFileSync("grep", ["-rl", args.query, root, "--include=*.ts", "--include=*.tsx", "--include=*.js", "--include=*.py"], { encoding: "utf-8", maxBuffer: 1024 * 1024 })
-          const files = result.split("\n").filter(Boolean)
-          return { query: args.query, files, count: files.length }
-        } catch {
-          return { query: args.query, files: [], count: 0 }
+        const ownerWorkspace = requireOwnerWorkspace(userId, workspace)
+        const entries = await ownerWorkspace.listFiles()
+        const files: string[] = []
+        for (const entry of entries) {
+          if (entry.kind !== "file") continue
+          const content = await ownerWorkspace.readText(entry.path)
+          if (content.includes(args.query)) files.push(entry.path)
         }
+        return { query: args.query, files, count: files.length }
       }
       case "flowmind.web.fetch": {
         const res = await fetch(args.url, { signal: AbortSignal.timeout(10000) })
@@ -609,53 +663,16 @@ export class McpExecutor {
         return results.slice(0, 8)
       }
       case "flowmind.code.execute": {
-        const { execSync } = await import("child_process")
-        const tmpFile = `/tmp/flowmind-exec-${Date.now()}.${args.language === "python" ? "py" : args.language === "bash" ? "sh" : "js"}`
-        const fs = await import("fs/promises")
-        await fs.writeFile(tmpFile, args.code)
-        try {
-          const stdout = execSync(`${args.language === "python" ? "python3" : args.language === "bash" ? "bash" : "node"} ${tmpFile}`, {
-            encoding: "utf-8",
-            timeout: (args.timeout ?? 10000),
-            maxBuffer: 1024 * 1024,
-          })
-          return { stdout: stdout.trim(), stderr: "", exitCode: 0 }
-        } catch (e: any) {
-          return { stdout: e.stdout?.trim() ?? "", stderr: e.stderr?.trim() ?? e.message, exitCode: e.status ?? 1 }
-        } finally {
-          await fs.unlink(tmpFile).catch(() => {})
-        }
+        rejectUnboundedTool(toolName)
       }
       case "flowmind.code.lint": {
-        const lintResults: Array<{ line: number; column: number; message: string; severity: string }> = []
-        if (args.language === "javascript" || args.language === "typescript") {
-          try { new Function(args.code) } catch (e: any) {
-            const match = e.message.match(/line (\d+)/i)
-            lintResults.push({ line: match ? parseInt(match[1]!) : 1, column: 0, message: e.message, severity: "error" })
-          }
-        }
-        return lintResults
+        rejectUnboundedTool(toolName)
       }
       case "flowmind.git.diff": {
-        const { execFileSync } = await import("child_process")
-        const argsList = ["-C", args.repoPath, "diff", args.baseRef ?? "HEAD"]
-        if (args.targetRef) argsList.push(args.targetRef)
-        try {
-          return execFileSync("git", argsList, { encoding: "utf-8", maxBuffer: 1024 * 1024 })
-        } catch {
-          return "not a git repository"
-        }
+        rejectUnboundedTool(toolName)
       }
       case "flowmind.git.commit": {
-        const { execFileSync } = await import("child_process")
-        try {
-          execFileSync("git", ["-C", args.repoPath, "add", "-A"], { encoding: "utf-8" })
-          execFileSync("git", ["-C", args.repoPath, "commit", "-m", args.message], { encoding: "utf-8" })
-        } catch {
-          return { commitHash: "none" }
-        }
-        const hash = execFileSync("git", ["-C", args.repoPath, "rev-parse", "HEAD"], { encoding: "utf-8" }).trim()
-        return { commitHash: hash }
+        rejectUnboundedTool(toolName)
       }
       case "flowmind.memory.search": {
         if (!this.context.contextEngine) {
@@ -673,25 +690,7 @@ export class McpExecutor {
         }
       }
       case "flowmind.db.query": {
-        const connectionString = process.env.DATABASE_URL ?? ""
-        if (!connectionString) {
-          throw new Error("flowmind.db.query requires DATABASE_URL to be set")
-        }
-        const guardError = assertSafeReadOnlySql(args.sql)
-        if (guardError) {
-          throw new Error(guardError)
-        }
-        const { Client } = await import("pg")
-        const client = new Client({ connectionString })
-        await client.connect()
-        try {
-          const result = args.params && args.params.length > 0
-            ? await client.query(args.sql, args.params)
-            : await client.query(args.sql)
-          return { sql: args.sql, rowCount: result.rowCount ?? 0, fields: result.fields, rows: result.rows }
-        } finally {
-          await client.end()
-        }
+        rejectUnboundedTool(toolName)
       }
       case "flowmind.skill.run": {
         if (!this.context.skillEngine) {
@@ -707,43 +706,13 @@ export class McpExecutor {
         return this.context.triggerPipeline({ pipelineId: args.pipelineId, input: args.input ?? {}, userId })
       }
       case "flowmind.image.generate": {
-        const hfToken = process.env.HF_TOKEN ?? ""
-        if (!hfToken) {
-          throw new Error("flowmind.image.generate requires HF_TOKEN to be set")
-        }
-        const res = await fetch("https://api-inference.huggingface.co/models/black-forest-labs/FLUX.1-dev", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${hfToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ inputs: args.prompt }),
-          signal: AbortSignal.timeout(30_000),
-        })
-        if (!res.ok) {
-          const errText = await res.text().catch(() => "unknown error")
-          throw new Error(`HuggingFace image API error ${res.status}: ${errText.slice(0, 200)}`)
-        }
-        const blob = await res.blob()
-        const url = `data:image/png;base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}`
-        return { url, format: "png" }
+        if (!this.context.mediaProvider) throw new Error("An owner-scoped media provider is required")
+        const image = await this.context.mediaProvider(userId).generateImage(args.prompt, args.model)
+        if (!image.url.startsWith("data:image/")) throw new Error("Image inference returned no image")
+        return image
       }
       case "flowmind.audio.transcribe": {
-        const hfToken = process.env.HF_TOKEN ?? ""
-        if (!hfToken) {
-          throw new Error("flowmind.audio.transcribe requires HF_TOKEN to be set")
-        }
-        const fs = await import("fs/promises")
-        const audio = await fs.readFile(args.filePath)
-        const res = await fetch("https://api-inference.huggingface.co/models/openai/whisper-large-v3", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${hfToken}`, "Content-Type": "audio/*" },
-          body: new Uint8Array(audio),
-          signal: AbortSignal.timeout(60_000),
-        })
-        if (!res.ok) {
-          const errText = await res.text().catch(() => "unknown error")
-          throw new Error(`HuggingFace transcription API error ${res.status}: ${errText.slice(0, 200)}`)
-        }
-        const data = (await res.json()) as { text?: string }
-        return { text: data.text ?? "", segments: [] }
+        rejectUnboundedTool(toolName)
       }
       case "flowmind.git.pr": {
         const token = process.env.GITHUB_TOKEN ?? ""
@@ -854,19 +823,37 @@ export class McpExecutor {
   private async executeExternalTool(
     toolName: string,
     args: unknown,
-    _userId: string,
+    authenticatedOwnerId: string,
+    capabilities: McpExecutionCapabilities,
   ): Promise<{ success: boolean; data?: unknown; error?: string }> {
-    const serverId = this.toolRouter.resolve(toolName)
-    if (!serverId) {
-      return { success: false, error: `Tool '${toolName}' is not implemented: no MCP server registered for it` }
+    const serverId = capabilities.externalServerId
+    const ownerContext = capabilities.ownerContext
+    if (!serverId || !ownerContext) {
+      const serverIds = this.toolRouter.listServerIds(toolName)
+      if (serverIds.length > 1) {
+        return {
+          success: false,
+          error: `Tool '${toolName}' is ambiguous across MCP servers; an owner-qualified MCP server capability is required`,
+        }
+      }
+      return { success: false, error: `Tool '${toolName}' requires an owner-qualified MCP server capability` }
+    }
+    if (!ownerContext.ownerId || ownerContext.ownerId !== authenticatedOwnerId) {
+      return { success: false, error: `Tool '${toolName}' has no matching authenticated MCP owner context` }
     }
 
-    const server = this.registry.getServer(serverId)
+    const server = await ownerContext.resolveServer(serverId)
     if (!server) {
-      return { success: false, error: `MCP server '${serverId}' is not registered` }
+      return { success: false, error: `MCP server '${serverId}' is no longer available for this owner` }
+    }
+    if (server.ownerId !== ownerContext.ownerId) {
+      return { success: false, error: `MCP server '${server.id}' is not owned by the authenticated MCP owner` }
     }
     if (!server.enabled) {
       return { success: false, error: `MCP server '${server.name}' is disabled` }
+    }
+    if (!this.toolRouter.resolve(toolName, server.id)) {
+      return { success: false, error: `Tool '${toolName}' is not registered on MCP server '${server.name}'` }
     }
 
     try {

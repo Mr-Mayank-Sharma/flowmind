@@ -116,7 +116,7 @@ describe("OllamaProvider", () => {
     await expect(provider.complete({
       model: "nonexistent",
       messages: [{ role: "user", content: "hi" }],
-    })).rejects.toThrow("Ollama API error 404")
+    })).rejects.toMatchObject({ code: "UPSTREAM_ERROR", status: 404, message: "The selected inference provider failed" })
   })
 
   it("reports error via onError callback during stream", async () => {
@@ -128,10 +128,10 @@ describe("OllamaProvider", () => {
     await expect(provider.stream(
       { model: "test", messages: [{ role: "user", content: "hi" }] },
       { onError },
-    )).rejects.toThrow("Ollama API error 400")
+    )).rejects.toMatchObject({ code: "UPSTREAM_ERROR", status: 400, message: "The selected inference provider failed" })
 
     expect(onError).toHaveBeenCalledTimes(1)
-    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("Ollama API error 400") }))
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "UPSTREAM_ERROR", status: 400 }))
   })
 
   it("exposes Ollama model list via provider-registry (static models already present)", () => {

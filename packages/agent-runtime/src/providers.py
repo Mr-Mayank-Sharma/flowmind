@@ -5,9 +5,11 @@ import json
 import os
 from typing import Any, AsyncGenerator
 from dataclasses import dataclass, field
+from contextlib import aclosing
 
 import httpx
 
+from src.inference_bridge import InferenceFailure, safe_inference_failure
 from src.models import StreamChunk
 
 
@@ -58,10 +60,10 @@ class ProviderRegistry:
     ) -> AsyncGenerator[StreamChunk, None]:
         p = self._providers.get(provider)
         if not p:
-            yield StreamChunk.error(f"Unknown provider: {provider}")
-            return
-        async for chunk in p.chat(model, messages, **kwargs):
-            yield chunk
+            raise InferenceFailure("PROVIDER_UNAVAILABLE")
+        async with aclosing(p.chat(model, messages, **kwargs)) as stream:
+            async for chunk in stream:
+                yield chunk
 
 
 registry = ProviderRegistry()
@@ -76,11 +78,10 @@ class BaseProvider:
     async def discover(self) -> list[ModelInfo]:
         return []
 
-    async def chat(
+    def chat(
         self, model: str, messages: list[dict], **kwargs
     ) -> AsyncGenerator[StreamChunk, None]:
-        yield StreamChunk.error(f"Provider {self.name} not implemented")
-        return
+        raise InferenceFailure("PROVIDER_UNAVAILABLE")
 
 
 # ── Ollama Provider ──────────────────────────────────────────────────
@@ -173,26 +174,35 @@ class OllamaProvider(BaseProvider):
         self, model: str, messages: list[dict], **kwargs
     ) -> AsyncGenerator[StreamChunk, None]:
         try:
-            async with httpx.AsyncClient(timeout=120) as client:
+            content = ""
+            async with httpx.AsyncClient(timeout=120, trust_env=False) as client:
                 async with client.stream(
                     "POST",
                     f"{OLLAMA_HOST}/api/chat",
                     json={"model": model, "messages": messages, "stream": True},
                 ) as resp:
+                    if not resp.is_success:
+                        raise InferenceFailure(status=resp.status_code)
                     async for line in resp.aiter_lines():
                         if not line.strip():
                             continue
-                        try:
-                            data = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if "message" in data and "content" in data["message"]:
-                            yield StreamChunk.token(data["message"]["content"])
-                        if data.get("done"):
+                        data = json.loads(line)
+                        if not isinstance(data, dict) or "error" in data or type(data.get("done")) is not bool:
+                            raise InferenceFailure()
+                        text = data.get("message", {}).get("content", "")
+                        if not isinstance(text, str):
+                            raise InferenceFailure()
+                        if text:
+                            content += text
+                            yield StreamChunk.token(text)
+                        if data["done"]:
+                            if not content.strip():
+                                raise InferenceFailure("EMPTY_RESPONSE")
                             yield StreamChunk.done()
                             return
-        except Exception as e:
-            yield StreamChunk.error(f"Ollama error: {e}")
+                    raise InferenceFailure()
+        except Exception as error:
+            raise safe_inference_failure(error) from None
 
     async def pull_model(self, name: str) -> AsyncGenerator[str, None]:
         try:
@@ -227,296 +237,99 @@ class OllamaProvider(BaseProvider):
 class HuggingFaceProvider(BaseProvider):
     name = "huggingface"
 
-    async def discover(self) -> list[ModelInfo]:
-        models: list[ModelInfo] = []
-        try:
-            import torch
-            from transformers import pipeline
-
-            models.append(
-                ModelInfo(
-                    id="transformers-pipeline",
-                    provider="huggingface",
-                    name="HuggingFace Transformers (local)",
-                    description=f"PyTorch {torch.__version__} with transformers pipeline",
-                    capabilities=["text"],
-                    context_length=2048,
-                    local=True,
-                    available=True,
-                    size="SDK installed",
-                )
-            )
-        except ImportError:
-            pass
-
+    def _cached_models(self) -> dict[str, str]:
+        models: dict[str, str] = {}
         hf_cache = os.path.expanduser("~/.cache/huggingface/hub")
-        if os.path.isdir(hf_cache):
-            try:
-                for entry in os.listdir(hf_cache):
-                    if entry.startswith("models--"):
-                        name = entry.replace("models--", "").replace("--", "/")
-                        models.append(
-                            ModelInfo(
-                                id=name,
-                                provider="huggingface",
-                                name=name,
-                                description="Cached HuggingFace model",
-                                capabilities=["text"],
-                                context_length=2048,
-                                local=True,
-                                available=True,
-                                size="cached",
-                            )
-                        )
-            except Exception:
-                pass
+        if not os.path.isdir(hf_cache):
+            return models
+        try:
+            for entry in os.listdir(hf_cache):
+                if not entry.startswith("models--"):
+                    continue
+                name = entry.replace("models--", "").replace("--", "/")
+                snapshots = os.path.join(hf_cache, entry, "snapshots")
+                if not os.path.isdir(snapshots):
+                    continue
+                for revision in sorted(os.listdir(snapshots), reverse=True):
+                    path = os.path.join(snapshots, revision)
+                    if not os.path.isdir(path):
+                        continue
+                    files = os.listdir(path)
+                    weights_present = any(file.endswith(".safetensors") or (file.startswith("pytorch_model") and file.endswith(".bin")) for file in files)
+                    if "config.json" not in files or not weights_present:
+                        continue
+                    models[name] = path
+                    break
+        except OSError:
+            pass
         return models
+
+    async def discover(self) -> list[ModelInfo]:
+        return [
+            ModelInfo(id=name, provider="huggingface", name=name, description="Cached local HuggingFace model", context_length=2048, local=True, available=True, size="cached")
+            for name in self._cached_models()
+        ]
+
+    def _generate_cached(self, path: str, prompt: str) -> str:
+        from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
+
+        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, token=False)
+        model = AutoModelForCausalLM.from_pretrained(path, local_files_only=True, token=False)
+        output = pipeline("text-generation", model=model, tokenizer=tokenizer)(prompt, max_length=200, do_sample=True)
+        text = output[0]["generated_text"]
+        if not isinstance(text, str) or not text.strip():
+            raise InferenceFailure("EMPTY_RESPONSE")
+        return text
 
     async def chat(
         self, model: str, messages: list[dict], **kwargs
     ) -> AsyncGenerator[StreamChunk, None]:
         last = messages[-1]["content"] if messages else ""
         try:
-            from transformers import pipeline as hf_pipeline
-
-            pipe = hf_pipeline("text-generation", model=model or "gpt2")
-            out = pipe(last, max_length=200, do_sample=True)[0]["generated_text"]
+            path = self._cached_models().get(model)
+            if not path:
+                raise InferenceFailure("MODEL_UNAVAILABLE")
+            out = await asyncio.to_thread(self._generate_cached, path, last)
             for word in out.split():
                 yield StreamChunk.token(word + " ")
                 await asyncio.sleep(0.01)
             yield StreamChunk.done()
-        except Exception as e:
-            yield StreamChunk.error(f"HF error: {e}")
+        except Exception as error:
+            raise safe_inference_failure(error) from None
 
 
 # ── OpenAI Provider ──────────────────────────────────────────────────
 
 
-class OpenAIProvider(BaseProvider):
-    name = "openai"
+class CloudMetadataProvider(BaseProvider):
+    catalog: tuple[tuple[str, str, int], ...] = ()
 
     async def discover(self) -> list[ModelInfo]:
-        api_key = os.environ.get("OPENAI_API_KEY", "")
-        if not api_key:
-            return [
-                ModelInfo(
-                    id="gpt-4o",
-                    provider="openai",
-                    name="GPT-4o",
-                    description="OpenAI flagship model (requires API key)",
-                    capabilities=["text", "vision", "code"],
-                    context_length=128000,
-                    pricing="$2.50/$10.00 per 1M tokens",
-                    local=False,
-                    available=False,
-                ),
-                ModelInfo(
-                    id="gpt-4o-mini",
-                    provider="openai",
-                    name="GPT-4o Mini",
-                    description="Fast, affordable OpenAI model (requires API key)",
-                    capabilities=["text", "vision", "code"],
-                    context_length=128000,
-                    pricing="$0.15/$0.60 per 1M tokens",
-                    local=False,
-                    available=False,
-                ),
-                ModelInfo(
-                    id="gpt-4-turbo",
-                    provider="openai",
-                    name="GPT-4 Turbo",
-                    description="High-performance OpenAI model (requires API key)",
-                    capabilities=["text", "code", "vision"],
-                    context_length=128000,
-                    pricing="$10.00/$30.00 per 1M tokens",
-                    local=False,
-                    available=False,
-                ),
-                ModelInfo(
-                    id="gpt-3.5-turbo",
-                    provider="openai",
-                    name="GPT-3.5 Turbo",
-                    description="Fast, cost-effective OpenAI model (requires API key)",
-                    capabilities=["text", "code"],
-                    context_length=16385,
-                    pricing="$0.50/$1.50 per 1M tokens",
-                    local=False,
-                    available=False,
-                ),
-            ]
-        try:
-            import openai as oai
-            client = oai.AsyncClient(api_key=api_key)
-            models_list = await client.models.list()
-            result = []
-            for m in models_list:
-                result.append(
-                    ModelInfo(
-                        id=m.id,
-                        provider="openai",
-                        name=m.id,
-                        description=f"OpenAI model (via API key)",
-                        capabilities=["text"],
-                        context_length=128000,
-                        local=False,
-                        available=True,
-                    )
-                )
-            return result
-        except Exception as e:
-            return [
-                ModelInfo(
-                    id="gpt-4o",
-                    provider="openai",
-                    name="GPT-4o",
-                    description=f"OpenAI (API key invalid: {e})",
-                    capabilities=["text", "vision", "code"],
-                    context_length=128000,
-                    local=False,
-                    available=False,
-                ),
-            ]
+        return [
+            ModelInfo(id=model, provider=self.name, name=name, description="Personal credentials are resolved by the authenticated FlowMind API", capabilities=["text"], context_length=context, local=False, available=False)
+            for model, name, context in self.catalog
+        ]
 
-    async def chat(
-        self, model: str, messages: list[dict], **kwargs
-    ) -> AsyncGenerator[StreamChunk, None]:
-        api_key = os.environ.get("OPENAI_API_KEY", "")
-        if not api_key:
-            yield StreamChunk.error("OPENAI_API_KEY not configured")
-            return
-        try:
-            import openai as oai
-            client = oai.AsyncClient(api_key=api_key)
-            stream = await client.chat.completions.create(
-                model=model,
-                messages=messages,
-                stream=True,
-                **kwargs,
-            )
-            async for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    yield StreamChunk.token(chunk.choices[0].delta.content)
-            yield StreamChunk.done()
-        except Exception as e:
-            yield StreamChunk.error(f"OpenAI error: {e}")
+
+class OpenAIProvider(CloudMetadataProvider):
+    name = "openai"
+    catalog = (("gpt-4o", "GPT-4o", 128000), ("gpt-4o-mini", "GPT-4o Mini", 128000), ("gpt-4-turbo", "GPT-4 Turbo", 128000), ("gpt-3.5-turbo", "GPT-3.5 Turbo", 16385))
 
 
 # ── Anthropic Provider ──────────────────────────────────────────────
 
 
-class AnthropicProvider(BaseProvider):
+class AnthropicProvider(CloudMetadataProvider):
     name = "anthropic"
-
-    async def discover(self) -> list[ModelInfo]:
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        models = [
-            ModelInfo(
-                id="claude-sonnet-4-20250514",
-                provider="anthropic",
-                name="Claude Sonnet 4",
-                description="Anthropic's balanced model (requires API key)" if not api_key else "Available via API key",
-                capabilities=["text", "code", "reasoning"],
-                context_length=200000,
-                pricing="$3.00/$15.00 per 1M tokens",
-                local=False,
-                available=bool(api_key),
-            ),
-            ModelInfo(
-                id="claude-haiku-3-5",
-                provider="anthropic",
-                name="Claude Haiku 3.5",
-                description="Fast, affordable Anthropic model (requires API key)" if not api_key else "Available via API key",
-                capabilities=["text", "code"],
-                context_length=200000,
-                pricing="$0.80/$4.00 per 1M tokens",
-                local=False,
-                available=bool(api_key),
-            ),
-        ]
-        return models
-
-    async def chat(
-        self, model: str, messages: list[dict], **kwargs
-    ) -> AsyncGenerator[StreamChunk, None]:
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        if not api_key:
-            yield StreamChunk.error("ANTHROPIC_API_KEY not configured")
-            return
-        try:
-            import anthropic as ant
-            client = ant.AsyncAnthropic(api_key=api_key)
-            system_msg = None
-            chat_msgs = messages
-            if messages and messages[0].get("role") == "system":
-                system_msg = messages[0]["content"]
-                chat_msgs = messages[1:]
-            async with client.messages.stream(
-                model=model,
-                max_tokens=4096,
-                system=system_msg,
-                messages=chat_msgs,
-            ) as stream:
-                async for chunk in stream:
-                    if chunk.type == "content_block_delta" and chunk.delta.text:
-                        yield StreamChunk.token(chunk.delta.text)
-            yield StreamChunk.done()
-        except Exception as e:
-            yield StreamChunk.error(f"Anthropic error: {e}")
+    catalog = (("claude-sonnet-4-20250514", "Claude Sonnet 4", 200000), ("claude-haiku-3-5", "Claude Haiku 3.5", 200000))
 
 
 # ── Google Gemini Provider ──────────────────────────────────────────
 
 
-class GeminiProvider(BaseProvider):
+class GeminiProvider(CloudMetadataProvider):
     name = "google"
-
-    async def discover(self) -> list[ModelInfo]:
-        api_key = os.environ.get("GOOGLE_API_KEY", "")
-        models = [
-            ModelInfo(
-                id="gemini-2.5-flash",
-                provider="google",
-                name="Gemini 2.5 Flash",
-                description="Google's fast model (requires API key)" if not api_key else "Available via API key",
-                capabilities=["text", "vision", "code", "audio"],
-                context_length=1000000,
-                pricing="$0.15/$0.60 per 1M tokens",
-                local=False,
-                available=bool(api_key),
-            ),
-            ModelInfo(
-                id="gemini-2.5-pro",
-                provider="google",
-                name="Gemini 2.5 Pro",
-                description="Google's flagship model (requires API key)" if not api_key else "Available via API key",
-                capabilities=["text", "vision", "code", "audio", "reasoning"],
-                context_length=1000000,
-                pricing="$1.25/$5.00 per 1M tokens",
-                local=False,
-                available=bool(api_key),
-            ),
-        ]
-        return models
-
-    async def chat(
-        self, model: str, messages: list[dict], **kwargs
-    ) -> AsyncGenerator[StreamChunk, None]:
-        api_key = os.environ.get("GOOGLE_API_KEY", "")
-        if not api_key:
-            yield StreamChunk.error("GOOGLE_API_KEY not configured")
-            return
-        try:
-            import google.generativeai as genai
-            genai.configure(api_key=api_key)
-            gen_model = genai.GenerativeModel(model)
-            last = messages[-1]["content"] if messages else ""
-            response = await gen_model.generate_content_async(last, stream=True)
-            async for chunk in response:
-                if chunk.text:
-                    yield StreamChunk.token(chunk.text)
-            yield StreamChunk.done()
-        except Exception as e:
-            yield StreamChunk.error(f"Google AI error: {e}")
+    catalog = (("gemini-2.5-flash", "Gemini 2.5 Flash", 1000000), ("gemini-2.5-pro", "Gemini 2.5 Pro", 1000000))
 
 
 # ── Helpers ─────────────────────────────────────────────────────────

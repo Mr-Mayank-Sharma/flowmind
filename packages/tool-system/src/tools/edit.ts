@@ -1,8 +1,7 @@
-import fs from "fs"
-import path from "path"
+import path from "node:path"
 import { createTwoFilesPatch } from "diff"
-import type { ToolDef, ToolInfo, ToolContext, ExecuteResult } from "../types"
-import { truncateOutput } from "../truncation"
+import type { ToolInfo, ToolContext, ExecuteResult } from "../types"
+import { requireToolWorkspace } from "../types"
 
 function normalizeLineEndings(text: string): string {
   return text.replaceAll("\r\n", "\n")
@@ -39,7 +38,6 @@ const lineTrimmedReplacer: Replacer = (content, oldStr, newStr) => {
     if (match) {
       const before = contentLines.slice(0, i).join("\n")
       const after = contentLines.slice(i + oldLines.length).join("\n")
-      const glue = before.length > 0 && after.length > 0 ? "\n" : ""
       return { found: true, content: before + (before.length > 0 ? "\n" : "") + newStr + (after.length > 0 ? "\n" : "") + after }
     }
   }
@@ -96,7 +94,7 @@ export const EditToolInfo: ToolInfo = {
     parameters: {
       type: "object",
       properties: {
-        filePath: { type: "string", description: "The absolute path to the file to modify" },
+        filePath: { type: "string", description: "The owner-workspace-relative path to the file to modify" },
         oldString: { type: "string", description: "The text to replace" },
         newString: { type: "string", description: "The text to replace it with (must be different from oldString)" },
         replaceAll: { type: "boolean", description: "Replace all occurrences (default false)" },
@@ -104,69 +102,58 @@ export const EditToolInfo: ToolInfo = {
       required: ["filePath", "oldString", "newString"],
     },
     async execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ExecuteResult> {
-      const filePath = args.filePath as string
-      const oldString = args.oldString as string
-      const newString = args.newString as string
-      const replaceAll = args.replaceAll as boolean | undefined
+      const workspace = requireToolWorkspace(ctx)
+      const oldString = args.oldString
+      const newString = args.newString
+      const replaceAll = args.replaceAll ?? false
 
-      if (!filePath || !oldString || newString === undefined) {
+      if (typeof args.filePath !== "string" || !args.filePath || typeof oldString !== "string" || !oldString || typeof newString !== "string") {
         throw new Error("Missing required arguments: filePath, oldString, newString")
       }
+      if (typeof replaceAll !== "boolean") throw new Error("replaceAll must be a boolean")
       if (oldString === newString) {
         throw new Error("oldString and newString must differ")
       }
 
-      const resolvedPath = path.resolve(filePath)
+      const filePath = workspace.relativePath(args.filePath)
 
       await ctx.ask({
         permission: "edit",
-        patterns: [path.relative(process.cwd(), resolvedPath)],
+        patterns: [filePath],
         always: ["*"],
-        metadata: { filePath: resolvedPath },
+        metadata: { filePath },
       })
 
-      const content = fs.readFileSync(resolvedPath, "utf-8")
+      const content = await workspace.readText(filePath)
       const normalized = normalizeLineEndings(content)
       const ending = detectLineEnding(content)
-
-      if (oldString === "") {
-        fs.mkdirSync(path.dirname(resolvedPath), { recursive: true })
-        const toWrite = normalizeLineEndings(newString)
-        fs.writeFileSync(resolvedPath, ending === "\r\n" ? toWrite.replaceAll("\n", "\r\n") : toWrite, "utf-8")
-        const diff = createTwoFilesPatch("/dev/null", resolvedPath, "", newString, "", "")
-        return {
-          title: `Created ${path.basename(resolvedPath)}`,
-          output: `File created: ${resolvedPath}`,
-          metadata: { diff, filePath: resolvedPath },
-        }
-      }
 
       if (replaceAll) {
         const result = normalized.split(oldString).join(normalizeLineEndings(newString))
         if (result === normalized) {
-          throw new Error(`oldString not found in ${resolvedPath}`)
+          throw new Error(`oldString not found in ${filePath}`)
         }
-        const diff = createTwoFilesPatch(resolvedPath, resolvedPath, content, result, "", "")
-        fs.writeFileSync(resolvedPath, ending === "\r\n" ? result.replaceAll("\n", "\r\n") : result, "utf-8")
+        const diff = createTwoFilesPatch(filePath, filePath, content, result, "", "")
+        await workspace.writeFile(filePath, ending === "\r\n" ? result.replaceAll("\n", "\r\n") : result)
         return {
-          title: `Edited ${path.basename(resolvedPath)}`,
-          output: `Replaced all occurrences in ${resolvedPath}`,
-          metadata: { diff, filePath: resolvedPath },
+          title: `Edited ${path.posix.basename(filePath)}`,
+          output: `Replaced all occurrences in ${filePath}`,
+          metadata: { diff, filePath },
         }
       }
 
       const result = applyReplace(normalized, normalizeLineEndings(oldString), normalizeLineEndings(newString))
       if (!result.found) {
-        throw new Error(`oldString not found in ${resolvedPath}`)
+        throw new Error(`oldString not found in ${filePath}`)
       }
 
-      const diff = createTwoFilesPatch(resolvedPath, resolvedPath, content, result.content, "", "")
-      fs.writeFileSync(resolvedPath, ending === "\r\n" ? result.content.replaceAll("\n", "\r\n") : result.content, "utf-8")
+      const diff = createTwoFilesPatch(filePath, filePath, content, result.content, "", "")
+      await workspace.writeFile(filePath, ending === "\r\n" ? result.content.replaceAll("\n", "\r\n") : result.content)
 
       return {
-        title: `Edited ${path.basename(resolvedPath)}`,
-        output: `Applied edit to ${resolvedPath}`,
-        metadata: { diff, filePath: resolvedPath },
+        title: `Edited ${path.posix.basename(filePath)}`,
+        output: `Applied edit to ${filePath}`,
+        metadata: { diff, filePath },
       }
     },
   }),

@@ -1,11 +1,16 @@
 import type { AgentTool } from "@flowmind/llm-router";
 import { McpConnectionPool, McpServerRegistry, McpToolRouter } from "@flowmind/mcp-executor";
-import type { McpServerConfig } from "@flowmind/mcp-executor";
+import type { McpAuthenticatedOwnerContext, McpServerConfig } from "@flowmind/mcp-executor";
 import { prisma, type McpServer, type McpServerTransport } from "@flowmind/db";
+import { ToolExecutionService } from "./tool-execution";
+import { createPrismaToolSessionRepository, ToolSessionService } from "./tool-sessions";
 
 export const mcpRegistry = new McpServerRegistry();
 export const mcpConnectionPool = new McpConnectionPool();
 export const mcpToolRouter = new McpToolRouter();
+export const mcpToolExecutionService = new ToolExecutionService(
+  new ToolSessionService(createPrismaToolSessionRepository(prisma)),
+);
 
 const TRANSPORT_MAP: Record<McpServerTransport, McpServerConfig["transport"]> = {
   STDIO: "stdio",
@@ -16,6 +21,7 @@ const TRANSPORT_MAP: Record<McpServerTransport, McpServerConfig["transport"]> = 
 export function rowToMcpServerConfig(row: McpServer): McpServerConfig {
   return {
     id: row.id,
+    ownerId: row.userId,
     name: row.name,
     transport: TRANSPORT_MAP[row.transport],
     command: row.command ?? undefined,
@@ -25,6 +31,20 @@ export function rowToMcpServerConfig(row: McpServer): McpServerConfig {
     enabled: row.enabled,
     lastError: row.lastError ?? undefined,
   };
+}
+
+export function createAuthenticatedMcpOwnerContext(ownerId: string): McpAuthenticatedOwnerContext {
+  return {
+    ownerId,
+    resolveServer: async (serverId) => {
+      const row = await getUserMcpServer(ownerId, serverId);
+      return row ? rowToMcpServerConfig(row) : null;
+    },
+  };
+}
+
+export function qualifyMcpToolName(serverId: string, toolName: string): string {
+  return `mcp.${serverId}.${toolName}`;
 }
 
 export async function listUserMcpServers(userId: string): Promise<McpServer[]> {
@@ -91,12 +111,39 @@ export async function listMcpAgentToolsForUser(userId: string): Promise<AgentToo
     mcpToolRouter.unregisterServer(config.id);
     for (const tool of tools) {
       mcpToolRouter.register(tool.name, config.id);
+      const ownerContext = createAuthenticatedMcpOwnerContext(userId);
       agentTools.push({
-        name: tool.name,
+        name: qualifyMcpToolName(row.id, tool.name),
         description: tool.description ?? `MCP tool from ${row.name}`,
         parameters: tool.inputSchema,
         async execute(args: Record<string, unknown>): Promise<string> {
-          const result = await mcpConnectionPool.callTool(config, tool.name, args);
+          const current = await ownerContext.resolveServer(row.id);
+          if (!current) {
+            throw new Error(`MCP server '${row.name}' is no longer available for this owner`);
+          }
+          if (current.ownerId !== ownerContext.ownerId) {
+            throw new Error(`MCP server '${row.name}' is not owned by the authenticated MCP owner`);
+          }
+          if (!current.enabled) {
+            throw new Error(`MCP server '${row.name}' is disabled`);
+          }
+          const currentConfig = current;
+          if (!mcpToolRouter.resolve(tool.name, currentConfig.id)) {
+            throw new Error(`MCP tool '${tool.name}' is no longer registered on server '${current.name}'`);
+          }
+          const execution = await mcpToolExecutionService.executeExternal({
+            ownerId: userId,
+            toolId: qualifyMcpToolName(row.id, tool.name),
+            args,
+            dispatch: async () => {
+              const currentOwner = await ownerContext.resolveServer(row.id)
+              if (!currentOwner) throw new Error(`MCP server '${row.name}' is no longer available for this owner`)
+              if (!currentOwner.enabled) throw new Error(`MCP server '${row.name}' is disabled`)
+              if (!mcpToolRouter.resolve(tool.name, currentOwner.id)) throw new Error(`MCP tool '${tool.name}' is no longer registered`)
+              return mcpConnectionPool.callTool(currentOwner, tool.name, args)
+            },
+          });
+          const result = execution.result as { success: boolean; content: string };
           if (!result.success) {
             throw new Error(result.content || `MCP tool '${tool.name}' reported an error`);
           }

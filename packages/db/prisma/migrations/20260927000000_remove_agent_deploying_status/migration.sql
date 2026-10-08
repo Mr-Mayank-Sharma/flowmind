@@ -6,6 +6,6 @@ UPDATE "agents" SET "status" = 'STOPPED' WHERE "status" = 'DEPLOYING';
 ALTER TYPE "AgentStatus" RENAME TO "AgentStatus_old";
 CREATE TYPE "AgentStatus" AS ENUM ('RUNNING', 'STOPPED', 'ERROR');
 ALTER TABLE "agents" ALTER COLUMN "status" DROP DEFAULT;
-ALTER TABLE "agents" ALTER COLUMN "status" SET DEFAULT 'STOPPED';
 ALTER TABLE "agents" ALTER COLUMN "status" TYPE "AgentStatus" USING "status"::text::"AgentStatus";
+ALTER TABLE "agents" ALTER COLUMN "status" SET DEFAULT 'STOPPED';
 DROP TYPE "AgentStatus_old";

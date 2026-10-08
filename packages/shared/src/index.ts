@@ -1,3 +1,5 @@
+export { emailSchema } from "./email";
+
 export enum UserRole {
   USER = "USER",
   ADMIN = "ADMIN",

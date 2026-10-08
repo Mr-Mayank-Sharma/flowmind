@@ -5,9 +5,12 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
-import { Switch } from "@/components/ui/switch"
+import { MfaSettings } from "./mfa-settings"
+import { ProviderSettings } from "./provider-settings"
+import { SamlSettings } from "./saml-settings"
+import { PasskeySettings } from "./passkey-settings"
 import {
-  Shield, Smartphone, LogOut, Key, Plus, Trash2, Copy, Loader2,
+  Smartphone, LogOut, Key, Plus, Trash2, Copy,
 } from "lucide-react"
 import { api } from "@/lib/api"
 import { useQuery, useMutation } from "@/hooks/use-query"
@@ -22,10 +25,6 @@ export function SecurityTab() {
   const { data: sessions = [], loading: sessionsLoading, refetch: refetchSessions } = useQuery(
     "settings:sessions",
     () => api.settings.getSessions(),
-  )
-  const { data: mfaStatus, refetch: refetchMfa } = useQuery(
-    "settings:mfaStatus",
-    () => api.auth.getMfaStatus(),
   )
 
   const { mutate: createToken } = useMutation(
@@ -42,9 +41,6 @@ export function SecurityTab() {
   const [tokenName, setTokenName] = useState("")
   const [showCreate, setShowCreate] = useState(false)
   const [newTokenValue, setNewTokenValue] = useState<string | null>(null)
-  const [mfaSetup, setMfaSetup] = useState<any>(null)
-  const [mfaCode, setMfaCode] = useState("")
-  const [mfaBusy, setMfaBusy] = useState(false)
 
   const handleCreate = async () => {
     if (!tokenName) return
@@ -52,50 +48,6 @@ export function SecurityTab() {
     if (result) {
       setNewTokenValue((result as any).token)
       setTokenName("")
-    }
-  }
-
-  const handleMfaToggle = async (enabled: boolean) => {
-    if (enabled) {
-      setMfaBusy(true)
-      try {
-        const setup = await api.auth.setupMfa()
-        setMfaSetup(setup)
-      } catch (e: any) {
-        toast.error(e?.message ?? "Failed to start MFA setup")
-      } finally {
-        setMfaBusy(false)
-      }
-    } else {
-      setMfaBusy(true)
-      try {
-        await api.auth.disableMfa()
-        refetchMfa()
-        toast.success("MFA disabled")
-      } catch (e: any) {
-        toast.error(e?.message ?? "Failed to disable MFA")
-      } finally {
-        setMfaBusy(false)
-      }
-    }
-  }
-
-  const confirmMfaSetup = async () => {
-    setMfaBusy(true)
-    try {
-      const ok = await api.auth.confirmMfa(mfaCode)
-      if (ok) {
-        setMfaSetup(null)
-        setMfaCode("")
-        refetchMfa()
-        toast.success("MFA enabled")
-      } else {
-        toast.error("Invalid verification code")
-      }
-    } catch (e: any) {
-      toast.error(e?.message ?? "Failed to verify code")
-    } finally {
-      setMfaBusy(false)
     }
   }
 
@@ -134,48 +86,10 @@ export function SecurityTab() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Multi-Factor Authentication</CardTitle>
-          <CardDescription>Add an extra layer of security to your account</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="flex items-center justify-between rounded-lg border bg-surface px-4 py-3">
-            <div className="flex items-center gap-3">
-              <Shield className="h-5 w-5 text-muted-foreground" />
-              <div>
-                <p className="text-sm font-medium">Authenticator App (TOTP)</p>
-                <p className="text-xs text-muted-foreground">Use Google Authenticator, Authy, or similar</p>
-              </div>
-            </div>
-            <Switch checked={mfaStatus?.enabled ?? false} onCheckedChange={handleMfaToggle} disabled={mfaBusy} />
-          </div>
-          {mfaSetup && (
-            <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/[0.02] p-4">
-              <p className="text-sm font-medium">Scan the QR code with your authenticator app</p>
-              <div className="flex flex-wrap items-center gap-4">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={mfaSetup.qrCodeUrl} alt="MFA QR code" className="h-40 w-40 rounded border bg-white" />
-                <div className="flex-1 space-y-2 min-w-0">
-                  <p className="text-xs text-muted-foreground">Or enter this secret manually:</p>
-                  <code className="block text-xs bg-muted px-2 py-1.5 rounded font-mono break-all">{mfaSetup.secret}</code>
-                </div>
-              </div>
-              <div className="flex items-end gap-2">
-                <div className="flex-1 space-y-1">
-                  <label className="text-xs text-muted-foreground">Verification code</label>
-                  <Input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="6-digit code" className="h-8 text-sm font-mono" />
-                </div>
-                <Button size="sm" className="h-8 text-xs" onClick={confirmMfaSetup} disabled={mfaBusy || mfaCode.length < 6}>
-                  {mfaBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                  Verify & Enable
-                </Button>
-                <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setMfaSetup(null)}>Cancel</Button>
-              </div>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+      <MfaSettings />
+      <PasskeySettings />
+      <ProviderSettings />
+      <SamlSettings />
 
       <Card>
         <CardHeader>

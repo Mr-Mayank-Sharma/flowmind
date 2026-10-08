@@ -5,25 +5,23 @@ import json
 import os
 import re
 from typing import Any, AsyncGenerator
+from contextlib import aclosing
 
 import httpx
 
 from src.context_engine import ContextEngine
+from src.inference_bridge import InferenceFailure, TrustedInferenceContext, internal_auth_headers, require_inference_chunk, safe_inference_failure
 from src.llm_router import LLMRouter
 from src.models import Memory, StreamChunk
 from src.resilience import ToolExecutor
 from src.skill_engine import SkillEngine
 
 API_URL = os.environ.get("FLOWMIND_API_URL", "http://localhost:3001")
-AGENT_API_KEY = os.environ.get("AGENT_API_KEY", "")
 MAX_AGENT_ITERATIONS = 10
 
 
 def _internal_auth_headers() -> dict[str, str]:
-    """Send the shared internal token so callbacks to the API authenticate."""
-    if AGENT_API_KEY:
-        return {"x-internal-token": AGENT_API_KEY}
-    return {}
+    return internal_auth_headers()
 
 SYSTEM_PROMPT = (
     "You are FlowMind Agent, an AI assistant that helps users build websites, apps, "
@@ -46,7 +44,7 @@ You have access to these tools:
 To use a tool, output EXACTLY this format (with the actual arguments):
 
 <tool name="write">
-filePath: /absolute/path/to/file.html
+filePath: portfolio/index.html
 content: <!DOCTYPE html>
 <html>...
 </tool>
@@ -69,11 +67,13 @@ TOOLS_DESCRIPTION = (
 
 
 class AgentOrchestrator:
-    def __init__(self, user_id: str) -> None:
+    def __init__(self, user_id: str, inference_context: TrustedInferenceContext | None = None) -> None:
+        if inference_context and inference_context.user_id != user_id:
+            raise InferenceFailure("INVALID_OWNER")
         self.user_id = user_id
         self.context_engine = ContextEngine(qdrant_url=os.environ.get("QDRANT_URL") or None)
         self.skill_engine = SkillEngine()
-        self.llm_router = LLMRouter()
+        self.llm_router = LLMRouter(inference_context)
         self.tool_executor = ToolExecutor()
         self._history: list[Memory] = []
 
@@ -83,8 +83,9 @@ class AgentOrchestrator:
         await self.llm_router.discover_models()
         config = {"estimated_tokens": len(prompt.split()), "prefer_local": True}
         provider_name, model_name = self.llm_router.select_provider(config)
-        async for chunk in self.llm_router.stream_response(prompt, provider_name, model_name):
-            yield chunk
+        async with aclosing(self.llm_router.stream_response(prompt, provider_name, model_name)) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def _stream_chat(
         self, messages: list[dict], system_prompt: str = ""
@@ -97,8 +98,9 @@ class AgentOrchestrator:
         await self.llm_router.discover_models()
         config = {"estimated_tokens": sum(len(m.get("content", "").split()) for m in full_messages), "prefer_local": True}
         provider_name, model_name = self.llm_router.select_provider(config)
-        async for chunk in self.llm_router.stream_chat(provider_name, model_name, full_messages):
-            yield chunk
+        async with aclosing(self.llm_router.stream_chat(provider_name, model_name, full_messages)) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def _build_prompt(self, message: str, context_blocks: list[dict[str, Any]]) -> str:
         parts = [SYSTEM_PROMPT]
@@ -286,8 +288,8 @@ h2 { font-size: 1.75rem; margin-bottom: 1.5rem; color: #1a1a2e; }
 footer { text-align: center; padding: 2rem; color: #777; font-size: .85rem; border-top: 1px solid #e0e0e0; margin-top: 2rem; }"""
 
         return [
-            ("/home/mayanksharma/Desktop/portfolio/index.html", html),
-            ("/home/mayanksharma/Desktop/portfolio/style.css", css),
+            ("portfolio/index.html", html),
+            ("portfolio/style.css", css),
         ]
 
     # ── Tool Execution Bridge ──────────────────────────────────────────
@@ -297,7 +299,7 @@ footer { text-align: center; padding: 2rem; color: #777; font-size: .85rem; bord
             async with httpx.AsyncClient(timeout=60) as client:
                 r = await client.post(
                     f"{API_URL}/api/internal/execute-tool",
-                    json={"toolId": tool_id, "args": args},
+                    json={"ownerId": self.user_id, "toolId": tool_id, "args": args},
                     headers=_internal_auth_headers(),
                 )
                 if r.is_success:
@@ -337,11 +339,18 @@ footer { text-align: center; padding: 2rem; color: #777; font-size: .85rem; bord
             system = SYSTEM_PROMPT + "\n\n" + TOOL_CALLING_PROMPT
 
             response = ""
-            async for chunk in self._stream_chat(conversations, system_prompt=system):
-                if chunk.type == "token":
-                    response += chunk.content
-                if chunk.type == "error":
-                    break
+            completed = False
+            async with aclosing(self._stream_chat(conversations, system_prompt=system)) as stream:
+                async for chunk in stream:
+                    require_inference_chunk(chunk)
+                    if chunk.type == "token":
+                        response += chunk.content
+                    if chunk.type == "done":
+                        completed = True
+            if not completed:
+                raise InferenceFailure()
+            if not response.strip():
+                raise InferenceFailure("EMPTY_RESPONSE")
 
             tool_calls = self._parse_tool_calls(response)
 
@@ -363,7 +372,7 @@ footer { text-align: center; padding: 2rem; color: #777; font-size: .85rem; bord
                 used_plan = True
 
         if not final_text:
-            final_text = response if "response" in dir() else "I completed the task."
+            final_text = response
 
         if not used_plan:
             execution_keywords = [
@@ -388,17 +397,26 @@ footer { text-align: center; padding: 2rem; color: #777; font-size: .85rem; bord
             "Create a plan as a JSON object with a 'steps' array. "
             "Each step has: 'tool' (one of: write, read, edit, bash, grep, glob, websearch, webfetch) "
             "and 'args' (object with the tool's parameter names as keys).\n\n"
-            "IMPORTANT: For the write tool, filePath MUST be an absolute path like /home/user/project/file.js. "
+            "IMPORTANT: filePath MUST be relative to the authenticated owner workspace, such as portfolio/index.html. "
             "Always include complete file contents in the 'content' argument.\n\n"
             "Example:\n"
-            '{"steps": [{"tool": "write", "args": {"filePath": "/home/user/project/index.html", "content": "<html>...</html>"}}, {"tool": "bash", "args": {"command": "echo done", "workdir": "/home/user/project"}}]}\n\n'
+            '{"steps": [{"tool": "write", "args": {"filePath": "portfolio/index.html", "content": "<html>...</html>"}}, {"tool": "bash", "args": {"command": "echo done"}}]}\n\n'
             "Respond with ONLY the JSON object, no other text."
         )
 
         plan_text = ""
-        async for chunk in self._call_llm(plan_prompt):
-            if chunk.type == "token":
-                plan_text += chunk.content
+        completed = False
+        async with aclosing(self._call_llm(plan_prompt)) as stream:
+            async for chunk in stream:
+                require_inference_chunk(chunk)
+                if chunk.type == "token":
+                    plan_text += chunk.content
+                if chunk.type == "done":
+                    completed = True
+        if not completed:
+            raise InferenceFailure()
+        if not plan_text.strip():
+            raise InferenceFailure("EMPTY_RESPONSE")
 
         plan = self._extract_json(plan_text)
         if plan and isinstance(plan.get("steps"), list) and len(plan["steps"]) > 0:
@@ -416,8 +434,6 @@ footer { text-align: center; padding: 2rem; color: #777; font-size: .85rem; bord
         if file_blocks:
             chunks.append(StreamChunk.tool_call("plan", {"source": "markdown_blocks"}))
             for filepath, content in file_blocks:
-                if not filepath.startswith("/"):
-                    filepath = f"/home/mayanksharma/Desktop/portfolio/{filepath}"
                 result = await self._execute_via_api("write", {"filePath": filepath, "content": content})
                 chunks.append(StreamChunk.tool_result(f"write_{os.path.basename(filepath)}", result))
             return chunks
@@ -489,17 +505,23 @@ footer { text-align: center; padding: 2rem; color: #777; font-size: .85rem; bord
 
         prompt = await self._build_prompt(message, context_blocks)
 
-        async for chunk in self._call_llm(prompt):
-            yield chunk
-            if chunk.type == "done":
-                self._history.append(
-                    Memory(
-                        user_id=self.user_id,
-                        content="",
-                        role="assistant",
-                        metadata={"stream_complete": True},
-                    )
-                )
+        content = ""
+        try:
+            async with aclosing(self._call_llm(prompt)) as stream:
+                async for chunk in stream:
+                    require_inference_chunk(chunk)
+                    if chunk.type == "token":
+                        content += chunk.content
+                        yield chunk
+                    if chunk.type == "done":
+                        if not content.strip():
+                            raise InferenceFailure("EMPTY_RESPONSE")
+                        self._history.append(Memory(user_id=self.user_id, content=content, role="assistant", metadata={"stream_complete": True}))
+                        yield chunk
+                        return
+            raise InferenceFailure()
+        except Exception as error:
+            yield safe_inference_failure(error).stream_chunk()
 
     async def send_message(
         self, message: str, context: list[dict[str, Any]] | None = None

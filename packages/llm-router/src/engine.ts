@@ -3,6 +3,7 @@ import { createOpenAIProvider } from "./providers/openai"
 import { createAnthropicProvider } from "./providers/anthropic"
 import { createGoogleProvider } from "./providers/google"
 import { createOllamaProvider } from "./providers/ollama"
+import { InferenceProviderError } from "./errors"
 
 export type {
   Message, ContentBlock, TextContent, ImageContent,
@@ -85,7 +86,7 @@ export class LLMEngine {
   private config: LLMConfig
 
   constructor(config: LLMConfig = {}) {
-    this.config = config
+    this.config = { ...config }
     this.initProviders()
   }
 
@@ -147,7 +148,21 @@ export class LLMEngine {
   }
 
   register(id: string, provider: ProviderFacade): void {
-    this.providers.set(id, provider)
+    this.providers.set(id, {
+      id,
+      baseUrl: provider.baseUrl,
+      async complete(req) {
+        return { ...await provider.complete(req), provider: id }
+      },
+      async stream(req, callbacks) {
+        const result = await provider.stream(req, {
+          ...callbacks,
+          onChunk: (chunk) => callbacks.onChunk?.({ ...chunk, provider: id }),
+          onDone: (done) => callbacks.onDone?.({ ...done, provider: id }),
+        })
+        return { ...result, provider: id }
+      },
+    })
   }
 
   getProvider(id: string): ProviderFacade | undefined {
@@ -159,7 +174,8 @@ export class LLMEngine {
   }
 
   updateConfig(config: Partial<LLMConfig>): void {
-    Object.assign(this.config, config)
+    this.config = { ...this.config, ...config }
+    this.providers.clear()
     this.initProviders()
   }
 
@@ -210,44 +226,11 @@ export class LLMEngine {
   }
 
   private resolveProvider(req: CompletionRequest): ProviderFacade {
-    if (req.provider) {
-      const explicit = this.providers.get(req.provider)
-      if (explicit) return explicit
-    }
-
-    if (req.model) {
-      const matched = this.matchModelToProvider(req.model)
-      if (matched) return matched
-    }
-
-    const first = this.providers.values().next().value
-    if (!first) throw new Error("No LLM providers configured. Set at least one API key.")
-    return first
-  }
-
-  // Picks the provider most likely to serve a model name. The old code
-  // always returned "openai" whenever a model was set, even if only
-  // Ollama or Anthropic was configured. Unknown names fall through so the
-  // caller gets the first configured provider instead of a wrong one.
-  private matchModelToProvider(model: string): ProviderFacade | undefined {
-    const normalized = model.toLowerCase()
-    const rules: Array<[RegExp, string]> = [
-      [/^gpt-/, "openai"],
-      [/^o[1-9](-|$)/, "openai"],
-      [/^chatgpt-/, "openai"],
-      [/^claude-/, "anthropic"],
-      [/^gemini-/, "google"],
-      [/^command(-|$)/, "cohere"],
-      [/^deepseek-/, "deepseek"],
-      [/^llama|^qwen|^mistral|^gemma|^phi|^tinyllama|^mxbai|^nomic/, "ollama"],
-    ]
-    for (const [pattern, providerId] of rules) {
-      if (pattern.test(normalized)) {
-        const provider = this.providers.get(providerId)
-        if (provider) return provider
-      }
-    }
-    return undefined
+    if (!req.provider) throw new InferenceProviderError("PROVIDER_REQUIRED")
+    const provider = this.providers.get(req.provider)
+    if (!provider) throw new InferenceProviderError("PROVIDER_UNAVAILABLE")
+    if (!req.model) throw new InferenceProviderError("MODEL_REQUIRED")
+    return provider
   }
 }
 

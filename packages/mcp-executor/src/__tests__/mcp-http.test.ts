@@ -99,6 +99,7 @@ describe("McpConnectionPool over HTTP (SSE transport)", () => {
     server = await startHttpDemoServer()
     config = {
       id: "demo-http",
+      ownerId: "owner-a",
       name: "demo-http",
       transport: "sse",
       baseUrl: `http://127.0.0.1:${server.port}/sse`,

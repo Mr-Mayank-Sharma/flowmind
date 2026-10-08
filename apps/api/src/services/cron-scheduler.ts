@@ -1,9 +1,10 @@
 import cron from "node-cron"
 import { prisma } from "@flowmind/db"
 import { PipelineEngine } from "@flowmind/pipeline-engine"
-import type { LLMProvider } from "@flowmind/pipeline-engine"
-import { buildLLMProvider, normalizeGraph } from "../lib/llm-factory"
+import { buildLLMProvider, normalizeGraph, publicInferenceError } from "../lib/llm-factory"
+import { buildMediaProvider } from "./provider-media"
 import { registerActiveRun, unregisterActiveRun } from "./active-runs"
+import { openPipelineExecutionContext, type PipelineExecutionContextHandle } from "./pipeline-execution-context"
 import { logger } from "../infrastructure";
 
 const log = logger.child({ component: "cron-scheduler" })
@@ -67,16 +68,15 @@ export function getCronScheduler() {
 }
 
 async function start() {
-  const llm = buildLLMProvider()
   const jobs = await prisma.cronJob.findMany({ where: { isActive: true } })
   log.info(`Loading ${jobs.length} active cron jobs`)
 
   for (const job of jobs) {
-    scheduleJob(job.id, job.expression, job.pipelineId, llm)
+    scheduleJob(job.id, job.expression, job.pipelineId)
   }
 }
 
-function scheduleJob(jobId: string, expression: string, pipelineId: string, llm: LLMProvider | undefined) {
+function scheduleJob(jobId: string, expression: string, pipelineId: string) {
   if (scheduledTasks.has(jobId)) {
     scheduledTasks.get(jobId)!.stop()
   }
@@ -87,23 +87,31 @@ function scheduleJob(jobId: string, expression: string, pipelineId: string, llm:
   }
 
   const task = cron.schedule(expression, async () => {
-    await executeJob(jobId, pipelineId, llm)
+    await executeJob(jobId, pipelineId)
   })
 
   scheduledTasks.set(jobId, task)
   log.info(`Scheduled job ${jobId} with expression: ${expression}`)
 }
 
-async function executeJob(jobId: string, pipelineId: string, llm: LLMProvider | undefined) {
+async function executeJob(jobId: string, pipelineId: string) {
   log.info(`Executing cron job ${jobId} for pipeline ${pipelineId}`)
 
   let runId: string | null = null
+  let runFinished = false
   const controller = new AbortController()
+  let executionContext: PipelineExecutionContextHandle | undefined
 
   try {
+    const job = await prisma.cronJob.findUnique({ where: { id: jobId } })
+    if (!job || !job.isActive || job.pipelineId !== pipelineId) return
     const pipeline = await prisma.pipeline.findUnique({ where: { id: pipelineId } })
     if (!pipeline) {
       log.error(`Pipeline ${pipelineId} not found for job ${jobId}`)
+      return
+    }
+    if (pipeline.userId !== job.userId) {
+      log.error({ jobId }, "Cron job owner does not own the associated pipeline")
       return
     }
 
@@ -118,7 +126,17 @@ async function executeJob(jobId: string, pipelineId: string, llm: LLMProvider | 
     runId = run.id
     registerActiveRun(run.id, controller)
 
-    const engine = new PipelineEngine({ llm })
+    executionContext = await openPipelineExecutionContext(job.userId, {
+      pipeline: { id: pipelineId, userId: job.userId },
+      run: { id: run.id, pipelineId },
+      session: { ownerId: job.userId, id: `pipeline-run:${run.id}` },
+    })
+    const engine = new PipelineEngine({
+      ownerContext: executionContext.ownerContext,
+      pipelineWorkspace: executionContext.workspace,
+      llm: buildLLMProvider(job.userId),
+      media: buildMediaProvider(job.userId),
+    })
     const graph = normalizeGraph(pipeline.graph)
 
     const result = await engine.execute(run.id, pipelineId, graph, { triggeredBy: "cron", jobId }, undefined, controller.signal)
@@ -133,13 +151,14 @@ async function executeJob(jobId: string, pipelineId: string, llm: LLMProvider | 
         completedAt: new Date(),
       },
     })
+    runFinished = true
 
     await prisma.cronJob.update({
       where: { id: jobId },
       data: {
         lastRunAt: new Date(),
         runCount: { increment: 1 },
-        nextRunAt: computeNextRun((await prisma.cronJob.findUnique({ where: { id: jobId } }))?.expression ?? ""),
+        nextRunAt: computeNextRun(job.expression),
       },
     })
 
@@ -154,7 +173,14 @@ async function executeJob(jobId: string, pipelineId: string, llm: LLMProvider | 
 
     log.info({ jobId, status: finalStatus, durationMs: result.durationMs }, "cron job completed")
   } catch (err) {
-    log.error({ err, jobId }, "cron job failed")
+    const safe = publicInferenceError(err)
+    log.error({ err: safe, jobId }, "cron job failed")
+    if (runId && !runFinished) {
+      await prisma.pipelineRun.update({
+        where: { id: runId },
+        data: { status: "FAILED", output: { error: safe.message }, completedAt: new Date() },
+      }).catch(() => { log.error({ jobId, runId }, "Failed to persist cron run failure") })
+    }
 
     await prisma.cronJob.update({
       where: { id: jobId },
@@ -164,6 +190,7 @@ async function executeJob(jobId: string, pipelineId: string, llm: LLMProvider | 
       },
     }).catch(() => {})
   } finally {
+    await executionContext?.close()
     if (runId) unregisterActiveRun(runId)
   }
 }
@@ -177,12 +204,11 @@ function stop() {
 }
 
 function reschedule(jobId: string, expression: string, pipelineId: string) {
-  const llm = buildLLMProvider()
   if (scheduledTasks.has(jobId)) {
     scheduledTasks.get(jobId)!.stop()
     scheduledTasks.delete(jobId)
   }
-  scheduleJob(jobId, expression, pipelineId, llm)
+  scheduleJob(jobId, expression, pipelineId)
 }
 
 function unschedule(jobId: string) {

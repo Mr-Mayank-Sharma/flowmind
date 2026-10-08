@@ -9,6 +9,7 @@ const fixturePath = fileURLToPath(new URL("./fixtures/demo-mcp-server.mjs", impo
 
 const stdioConfig: McpServerConfig = {
   id: "sec-stdio",
+  ownerId: "owner-a",
   name: "sec-stdio",
   transport: "stdio",
   command: process.execPath,
@@ -18,6 +19,7 @@ const stdioConfig: McpServerConfig = {
 
 const httpConfig = (baseUrl: string): McpServerConfig => ({
   id: "sec-http",
+  ownerId: "owner-a",
   name: "sec-http",
   transport: "streamable-http",
   baseUrl,

@@ -9,9 +9,11 @@
     "db:migrate": "prisma migrate dev",
     "db:seed": "tsx src/seed.ts",
     "db:studio": "prisma studio",
+    "test:migrations": "tsx src/verify-migrations.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@flowmind/shared": "workspace:*",
     "@prisma/client": "^5.14.0"
   },
   "devDependencies": {

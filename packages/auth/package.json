@@ -15,8 +15,10 @@
     "bcryptjs": "^2.4.3",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
-    "passport-saml": "^3.0.0",
-    "@xmldom/xmldom": "^0.9.10",
+    "@node-saml/node-saml": "5.1.0",
+    "xml-crypto": "6.3.3",
+    "zod": "^3.23.0",
+    "@xmldom/xmldom": "^0.9.12",
     "otpauth": "^9.3.6",
     "@simplewebauthn/server": "^10.0.0",
     "@simplewebauthn/types": "^10.0.0"
@@ -28,7 +30,6 @@
     "@types/bcryptjs": "^2.4.0",
     "@types/node": "^20.0.0",
     "@types/passport": "^1.0.0",
-    "@types/passport-jwt": "^4.0.0",
-    "@types/passport-saml": "^1.1.7"
+    "@types/passport-jwt": "^4.0.0"
   }
 }

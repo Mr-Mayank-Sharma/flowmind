@@ -48,6 +48,8 @@ export function LayoutWithSidebar({ children }: { children: ReactNode }) {
     setMounted(true)
   }, [])
 
+  if (pathname.startsWith("/auth/callback/")) return <>{children}</>
+
   if (noSidebarRoutes.includes(pathname)) {
     return (
       <>

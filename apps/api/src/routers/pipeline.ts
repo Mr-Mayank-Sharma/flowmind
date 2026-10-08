@@ -1,18 +1,25 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { router, protectedProcedure, publicProcedure } from "../middleware/trpc";
-import { prisma } from "@flowmind/db";
+import { prisma, type Prisma } from "@flowmind/db";
 import { PipelineEngine } from "@flowmind/pipeline-engine";
 import type { LLMProvider, PipelineGraph, WorkflowSettings, ApprovalDecision, SubPipelineRunner, ExecutionContext } from "@flowmind/pipeline-engine";
 import { buildLLMProvider, normalizeGraph } from "../lib/llm-factory";
+import { buildMediaProvider } from "../services/provider-media";
 import { getRunEmitter, cleanupRunEmitter } from "../services/run-emitters";
 import { getContextEngine } from "../services/context-engine";
 import { userGroupRoles } from "../services/group-access";
 import { registerActiveRun, unregisterActiveRun, getActiveRunController } from "../services/active-runs";
 import { logger } from "../infrastructure";
+import {
+  loadOwnerVerifiedPipelineExecutionRecord,
+  openPipelineExecutionContext,
+  type OwnerVerifiedPipelineExecutionRecord,
+  type PipelineExecutionContextHandle,
+} from "../services/pipeline-execution-context";
 
-function getLLM(): LLMProvider | undefined {
-  return buildLLMProvider();
+function getLLM(userId: string): LLMProvider {
+  return buildLLMProvider(userId);
 }
 
 const graphSchema = z.object({
@@ -41,9 +48,19 @@ interface ExecuteRunParams {
   settings?: WorkflowSettings;
   controller: AbortController;
   approvalOverrides?: Record<string, ApprovalDecision>;
+  authSessionId?: string | null;
+  executionRecord?: OwnerVerifiedPipelineExecutionRecord;
 }
 
 type PendingLog = { runId: string; nodeId: string; nodeType: string; input: any; output: any; error?: string; duration: number };
+
+function pipelineExecutionRecord(ownerId: string, pipelineId: string, runId: string, authSessionId?: string | null): OwnerVerifiedPipelineExecutionRecord {
+  return {
+    pipeline: { id: pipelineId, userId: ownerId },
+    run: { id: runId, pipelineId },
+    session: { ownerId, id: authSessionId ?? `pipeline-run:${runId}` },
+  };
+}
 
 async function executeRunBackground(params: ExecuteRunParams): Promise<void> {
   const runEmitter = getRunEmitter(params.runId);
@@ -73,46 +90,57 @@ async function executeRunBackground(params: ExecuteRunParams): Promise<void> {
     return getContextEngine().search({ text: q.text, userId: params.userId, topK: q.topK ?? 5, filters: q.filters });
   };
 
-  const engineWithStatus = new PipelineEngine({
-    llm: getLLM(),
-    ragSearch,
-    subPipelineRunner: buildSubPipelineRunner({ userId: params.userId, groupId: params.groupId }),
-    // No requestApproval callback: the humanApproval runner then reports
-    // status "awaiting_approval" and the engine pauses the run honestly.
-    // Resume decisions are supplied later via approvalOverrides.
-    onNodeStatus: async (event) => {
-      const emitter = getRunEmitter(params.runId);
-      emitter.emit("node", {
-        nodeId: event.nodeId,
-        nodeType: event.nodeType,
-        status: event.status,
-        error: event.error,
-        durationMs: event.durationMs,
-      });
+  let executionContext: PipelineExecutionContextHandle | undefined;
+  try {
+    executionContext = params.executionRecord
+      ? await openPipelineExecutionContext(params.userId, params.executionRecord)
+      : await openPipelineExecutionContext(
+          params.userId,
+          pipelineExecutionRecord(params.userId, params.pipelineId, params.runId, params.authSessionId),
+        );
 
-      if (event.status === "running") {
-        pendingLogs.set(event.nodeId, {
-          runId: params.runId, nodeId: event.nodeId, nodeType: event.nodeType,
-          input: {}, output: {}, duration: 0,
-        });
-      } else if (event.status === "completed" || event.status === "failed") {
-        const existing = pendingLogs.get(event.nodeId);
-        const entry: PendingLog = {
-          runId: params.runId,
+    const engineWithStatus = new PipelineEngine({
+      ownerContext: executionContext.ownerContext,
+      pipelineWorkspace: executionContext.workspace,
+      llm: getLLM(params.userId),
+      media: buildMediaProvider(params.userId),
+      ragSearch,
+      subPipelineRunner: buildSubPipelineRunner({ userId: params.userId, groupId: params.groupId }),
+      // No requestApproval callback: the humanApproval runner then reports
+      // status "awaiting_approval" and the engine pauses the run honestly.
+      // Resume decisions are supplied later via approvalOverrides.
+      onNodeStatus: async (event) => {
+        const emitter = getRunEmitter(params.runId);
+        emitter.emit("node", {
           nodeId: event.nodeId,
           nodeType: event.nodeType,
-          input: existing?.input ?? {},
-          output: event.error ? { error: event.error } : (event.output ?? {}),
+          status: event.status,
           error: event.error,
-          duration: event.durationMs ?? 0,
-        };
-        pendingLogs.set(event.nodeId, entry);
-        await flushLog(entry);
-      }
-    },
-  });
+          durationMs: event.durationMs,
+        });
 
-  try {
+        if (event.status === "running") {
+          pendingLogs.set(event.nodeId, {
+            runId: params.runId, nodeId: event.nodeId, nodeType: event.nodeType,
+            input: {}, output: {}, duration: 0,
+          });
+        } else if (event.status === "completed" || event.status === "failed") {
+          const existing = pendingLogs.get(event.nodeId);
+          const entry: PendingLog = {
+            runId: params.runId,
+            nodeId: event.nodeId,
+            nodeType: event.nodeType,
+            input: existing?.input ?? {},
+            output: event.error ? { error: event.error } : (event.output ?? {}),
+            error: event.error,
+            duration: event.durationMs ?? 0,
+          };
+          pendingLogs.set(event.nodeId, entry);
+          await flushLog(entry);
+        }
+      },
+    });
+
     const result = await engineWithStatus.execute(
       params.runId,
       params.pipelineId,
@@ -171,6 +199,7 @@ async function executeRunBackground(params: ExecuteRunParams): Promise<void> {
     runEmitter.emit("error", { message: err.message });
     logger.error({ err, runId: params.runId }, "pipeline run failed");
   } finally {
+    await executionContext?.close();
     unregisterActiveRun(params.runId);
     setTimeout(() => cleanupRunEmitter(params.runId), 60_000).unref?.();
   }
@@ -183,14 +212,19 @@ const MAX_SUB_PIPELINE_DEPTH = 5;
 // scoping (ragSearch) and a recursion-depth guard to prevent runaway nesting.
 function buildSubPipelineRunner(params: { userId: string; groupId: string | null }): SubPipelineRunner {
   const runSubPipeline = async (pipelineId: string, input: unknown, parentContext: ExecutionContext) => {
+    const ownerId = parentContext.ownerContext.ownerId;
+    if (ownerId !== params.userId) {
+      throw new Error(`Nested pipeline owner mismatch: authenticated owner is "${ownerId}"`);
+    }
+
     const depth = (parentContext.variables["$subPipelineDepth"] as number) ?? 0;
     if (depth >= MAX_SUB_PIPELINE_DEPTH) {
       throw new Error(`Sub-pipeline nesting too deep (max ${MAX_SUB_PIPELINE_DEPTH})`);
     }
 
     const sub = await prisma.pipeline.findUnique({ where: { id: pipelineId } });
-    const memberOf = sub?.groupId ? (await userGroupRoles(params.userId)).has(sub.groupId) : false;
-    if (!sub || (sub.userId !== params.userId && !memberOf)) {
+    const memberOf = sub?.groupId ? (await userGroupRoles(ownerId)).has(sub.groupId) : false;
+    if (!sub || (sub.userId !== ownerId && !memberOf)) {
       throw new Error(`Sub-pipeline not found or not accessible: ${pipelineId}`);
     }
 
@@ -208,12 +242,15 @@ function buildSubPipelineRunner(params: { userId: string; groupId: string | null
           text: q.text, userId: `group:${params.groupId}`, groupId: params.groupId, topK: q.topK ?? 5, filters: q.filters,
         });
       }
-      return getContextEngine().search({ text: q.text, userId: params.userId, topK: q.topK ?? 5, filters: q.filters });
+      return getContextEngine().search({ text: q.text, userId: ownerId, topK: q.topK ?? 5, filters: q.filters });
     };
 
     try {
       const engine = new PipelineEngine({
-        llm: getLLM(),
+        ownerContext: parentContext.ownerContext,
+        pipelineWorkspace: parentContext.pipelineWorkspace,
+        llm: getLLM(ownerId),
+        media: buildMediaProvider(ownerId),
         ragSearch,
         subPipelineRunner: { run: runSubPipeline },
         initialVariables: { ...parentContext.variables, $subPipelineDepth: depth + 1 },
@@ -247,11 +284,12 @@ export async function triggerPipelineForUser(params: {
   input?: Record<string, unknown>;
   settings?: WorkflowSettings;
   userId: string;
+  authSessionId?: string | null;
 }): Promise<{ runId: string; status: "RUNNING" }> {
-  const pipeline = await prisma.pipeline.findUnique({
-    where: { id: params.pipelineId },
+  const pipeline = await prisma.pipeline.findFirst({
+    where: { id: params.pipelineId, userId: params.userId },
   });
-  if (!pipeline || pipeline.userId !== params.userId) {
+  if (!pipeline) {
     throw new Error("Pipeline not found");
   }
 
@@ -263,6 +301,23 @@ export async function triggerPipelineForUser(params: {
       startedAt: new Date(),
     },
   });
+
+  let executionRecord: OwnerVerifiedPipelineExecutionRecord;
+  try {
+    executionRecord = await loadOwnerVerifiedPipelineExecutionRecord({
+      ownerId: params.userId,
+      pipelineId: pipeline.id,
+      runId: run.id,
+      authSessionId: params.authSessionId,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Pipeline execution context is invalid";
+    await prisma.pipelineRun.update({
+      where: { id: run.id },
+      data: { status: "FAILED", output: { error: message }, completedAt: new Date() },
+    }).catch(() => undefined);
+    throw error;
+  }
 
   const runEmitter = getRunEmitter(run.id);
   runEmitter.clearBuffer();
@@ -279,6 +334,7 @@ export async function triggerPipelineForUser(params: {
     input: params.input ?? {},
     settings: params.settings,
     controller: abortController,
+    executionRecord,
   });
 
   return { runId: run.id, status: "RUNNING" };
@@ -498,6 +554,7 @@ export const pipelineRouter = router({
           input: input.input,
           settings: input.settings,
           userId: ctx.userId!,
+          authSessionId: ctx.authSessionId,
         });
         return { ...result, outputs: [], durationMs: 0 };
       } catch (err) {
@@ -523,14 +580,51 @@ export const pipelineRouter = router({
       }
 
       const graph = normalizeGraph(pipeline.graph);
-      const nodeOutput = await new PipelineEngine({ llm: getLLM() }).executeSingleNode(
-        `test-${Date.now()}`,
-        input.pipelineId,
-        graph,
-        input.nodeId,
-        input.input ?? {},
-      );
-      return nodeOutput;
+      const run = await ctx.prisma.pipelineRun.create({
+        data: {
+          pipelineId: input.pipelineId,
+          status: "RUNNING",
+          input: JSON.parse(JSON.stringify(input.input ?? {})) as Prisma.InputJsonValue,
+          startedAt: new Date(),
+        },
+      });
+      let executionContext: PipelineExecutionContextHandle | undefined;
+      try {
+        executionContext = await openPipelineExecutionContext(
+          ctx.userId!,
+          pipelineExecutionRecord(ctx.userId!, input.pipelineId, run.id, ctx.authSessionId),
+        );
+        const nodeOutput = await new PipelineEngine({
+          ownerContext: executionContext.ownerContext,
+          pipelineWorkspace: executionContext.workspace,
+          llm: getLLM(ctx.userId!),
+          media: buildMediaProvider(ctx.userId!),
+        }).executeSingleNode(
+          run.id,
+          input.pipelineId,
+          graph,
+          input.nodeId,
+          input.input ?? {},
+        );
+        await ctx.prisma.pipelineRun.update({
+          where: { id: run.id },
+          data: {
+            status: nodeOutput.error ? "FAILED" : "SUCCESS",
+            output: nodeOutput as any,
+            completedAt: new Date(),
+          },
+        });
+        return nodeOutput;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Pipeline node execution failed";
+        await ctx.prisma.pipelineRun.update({
+          where: { id: run.id },
+          data: { status: "FAILED", output: { error: message }, completedAt: new Date() },
+        }).catch(() => undefined);
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message });
+      } finally {
+        await executionContext?.close();
+      }
     }),
 
   validate: protectedProcedure
@@ -543,7 +637,7 @@ export const pipelineRouter = router({
   simulate: protectedProcedure
     .input(z.object({ graph: graphSchema }))
     .query(async ({ input }) => {
-      const result = new PipelineEngine({ llm: getLLM() }).simulate(normalizeGraph(input.graph));
+      const result = new PipelineEngine().simulate(normalizeGraph(input.graph));
       return result;
     }),
 
@@ -555,7 +649,7 @@ export const pipelineRouter = router({
       filter: z.string().optional(),
     }))
     .query(async ({ input }) => {
-      return new PipelineEngine({ llm: getLLM() }).loadOptions(input.nodeType, input.field, input.config ?? {}, input.filter);
+      return new PipelineEngine().loadOptions(input.nodeType, input.field, input.config ?? {}, input.filter);
     }),
 
   getRuns: protectedProcedure
@@ -640,10 +734,18 @@ export const pipelineRouter = router({
       const abortController = new AbortController();
       registerActiveRun(paused.id, abortController);
 
+      let executionContext: PipelineExecutionContextHandle | undefined;
       try {
         const graph = normalizeGraph(paused.pipeline.graph);
+        executionContext = await openPipelineExecutionContext(
+          ctx.userId!,
+          pipelineExecutionRecord(ctx.userId!, paused.pipelineId, paused.id, ctx.authSessionId),
+        );
         const engineWithStatus = new PipelineEngine({
-          llm: getLLM(),
+          ownerContext: executionContext.ownerContext,
+          pipelineWorkspace: executionContext.workspace,
+          llm: getLLM(ctx.userId!),
+          media: buildMediaProvider(ctx.userId!),
           approvalOverrides,
           resumeFrom: pausedNodeId,
           initialOutputs: (pausedOutput?.outputs ?? []) as any[],
@@ -673,6 +775,7 @@ export const pipelineRouter = router({
         setTimeout(() => cleanupRunEmitter(paused.id), 60_000).unref?.();
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: err.message ?? "Pipeline resume failed" });
       } finally {
+        await executionContext?.close();
         unregisterActiveRun(paused.id);
       }
     }),
@@ -909,11 +1012,21 @@ export const pipelineRouter = router({
           emitter.clearBuffer();
           const abortController = new AbortController();
           registerActiveRun(run.id, abortController);
+          let executionContext: PipelineExecutionContextHandle | undefined;
 
           try {
             const rawGraph = pipeline.graph as any;
             const graph = normalizeGraph(rawGraph);
-            const batchEngine = new PipelineEngine({ llm: getLLM() });
+            executionContext = await openPipelineExecutionContext(
+              ctx.userId!,
+              pipelineExecutionRecord(ctx.userId!, input.id, run.id, ctx.authSessionId),
+            );
+            const batchEngine = new PipelineEngine({
+              ownerContext: executionContext.ownerContext,
+              pipelineWorkspace: executionContext.workspace,
+              llm: getLLM(ctx.userId!),
+              media: buildMediaProvider(ctx.userId!),
+            });
             const result = await batchEngine.execute(run.id, input.id, graph, batchInput, input.settings, abortController.signal);
 
             await ctx.prisma.pipelineRun.update({
@@ -936,6 +1049,7 @@ export const pipelineRouter = router({
             }
             emitter.emit("error", { message: err.message });
           } finally {
+            await executionContext?.close();
             unregisterActiveRun(run.id);
             setTimeout(() => cleanupRunEmitter(run.id), 60_000).unref?.();
           }

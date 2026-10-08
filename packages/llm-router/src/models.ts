@@ -2,28 +2,29 @@ const PREFERRED_LOCAL_MODELS = ["llama3.1", "llama3.2", "qwen2.5", "qwen2.5-code
 
 const CACHE_TTL_MS = 30_000
 
-let modelCache: { timestamp: number; models: string[] } | null = null
+const modelCache = new Map<string, { timestamp: number; models: string[] }>()
 
 export async function getInstalledOllamaModels(baseUrl?: string): Promise<string[]> {
-  if (modelCache && Date.now() - modelCache.timestamp < CACHE_TTL_MS) {
-    return modelCache.models
+  const ollamaBase = (baseUrl || process.env.OLLAMA_BASE_URL || process.env.OLLAMA_URL || "http://localhost:11434").replace(/\/$/, "")
+  const cached = modelCache.get(ollamaBase)
+  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+    return [...cached.models]
   }
 
-  const ollamaBase = baseUrl || process.env.OLLAMA_BASE_URL || process.env.OLLAMA_URL || "http://localhost:11434"
   try {
     const res = await fetch(`${ollamaBase}/api/tags`, { signal: AbortSignal.timeout(3000) })
     if (!res.ok) return []
     const data = (await res.json()) as { models?: Array<{ name: string }> }
     const models = (data.models ?? []).map((m) => m.name)
-    modelCache = { timestamp: Date.now(), models }
-    return models
+    modelCache.set(ollamaBase, { timestamp: Date.now(), models })
+    return [...models]
   } catch {
     return []
   }
 }
 
 export function clearOllamaModelCache(): void {
-  modelCache = null
+  modelCache.clear()
 }
 
 export async function resolveDefaultOllamaModel(requested?: string, baseUrl?: string): Promise<string | null> {

@@ -3,14 +3,17 @@
 import { Suspense, useState, useCallback, useEffect } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import Link from "next/link"
-import { Mail, Lock, User, Eye, EyeOff, ArrowRight, Sparkles, Loader2 } from "lucide-react"
+import { Mail, Lock, User, Eye, EyeOff, ArrowRight, Sparkles, Loader2, Building2, Fingerprint } from "lucide-react"
+import { startAuthentication } from "@simplewebauthn/browser"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Card, CardContent } from "@/components/ui/card"
 import { useAuth } from "@/hooks/use-auth"
 import { useToast } from "@/hooks/use-toast"
-import { api } from "@/lib/api"
+import { api, type MfaChallenge } from "@/lib/api"
+import { internalAuthRedirect } from "@/lib/auth-redirect"
+import { continueSamlRequest } from "@/lib/saml-navigation"
 
 type Mode = "signin" | "signup"
 
@@ -29,14 +32,16 @@ interface FormErrors {
 function LoginForm() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const { login, register, isAuthenticated } = useAuth()
+  const { login, completeMfa, completePasskey, register, isAuthenticated } = useAuth()
+  const [challenge, setChallenge] = useState<MfaChallenge | null>(null)
+  const [factorCode, setFactorCode] = useState("")
   const toast = useToast()
   const [mode, setMode] = useState<Mode>("signin")
 
-  const redirectTo = searchParams.get("redirect") || "/home"
+  const redirectTo = internalAuthRedirect(searchParams.get("redirect"))
 
   useEffect(() => {
-    if (isAuthenticated) router.push(redirectTo)
+    if (isAuthenticated) router.replace(redirectTo)
   }, [isAuthenticated, router, redirectTo])
 
   const [form, setForm] = useState<FormData>({ name: "", email: "", password: "" })
@@ -46,6 +51,20 @@ function LoginForm() {
   const [ssoLoading, setSsoLoading] = useState<string | null>(null)
   const [ssoProviders, setSsoProviders] = useState<{ id: string; name: string }[]>([])
   const [generalError, setGeneralError] = useState<string | null>(null)
+  const [organizationId, setOrganizationId] = useState("")
+
+  const handleOrganizationSignIn = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setSsoLoading("saml")
+    setGeneralError(null)
+    try {
+      const request = await api.auth.samlLogin(organizationId.trim())
+      continueSamlRequest(request, "login", redirectTo)
+    } catch (error) {
+      setGeneralError(error instanceof Error ? error.message : "Organization sign in failed")
+      setSsoLoading(null)
+    }
+  }
 
   useEffect(() => {
     api.auth.ssoProviders().then(setSsoProviders).catch(() => {})
@@ -56,9 +75,30 @@ function LoginForm() {
     setGeneralError(null)
     try {
       const { url } = await api.auth.ssoUrl(provider)
+      const state = new URL(url).searchParams.get("state")
+      if (state) sessionStorage.setItem(`flowmind-oauth-return:${state}`, redirectTo)
       window.location.href = url
-    } catch (err: any) {
-      setGeneralError(err?.message || "SSO is not configured")
+    } catch (err) {
+      setGeneralError(err instanceof Error ? err.message : "SSO is not configured")
+      setSsoLoading(null)
+    }
+  }
+
+  const handlePasskey = async () => {
+    setSsoLoading("passkey")
+    setGeneralError(null)
+    try {
+      const options = await api.auth.webauthnAuthOptions()
+      const credential = await startAuthentication(options)
+      const next = await completePasskey(credential)
+      if (next) {
+        setChallenge(next)
+        return
+      }
+      toast.success("Signed in successfully")
+    } catch (error) {
+      setGeneralError(error instanceof Error ? error.message : "Passkey sign in failed")
+    } finally {
       setSsoLoading(null)
     }
   }
@@ -104,19 +144,53 @@ function LoginForm() {
 
     try {
       if (mode === "signin") {
-        await login(form.email, form.password)
+        const next = await login(form.email, form.password)
+        setForm((previous) => ({ ...previous, password: "" }))
+        if (next) { setChallenge(next); setIsLoading(false); return }
         toast.success("Signed in successfully")
       } else {
         await register(form.email, form.password, form.name)
         toast.success("Account created successfully")
       }
-      setTimeout(() => router.push(redirectTo), 300)
-    } catch (err: any) {
-      const message = err?.message || "Something went wrong. Please try again."
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Something went wrong. Please try again."
       setGeneralError(message)
       setIsLoading(false)
     }
   }
+
+  const verifyFactor = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!challenge) return
+    if (Date.parse(challenge.expiresAt) <= Date.now()) { setGeneralError("This challenge expired. Return to sign in and try again."); return }
+    setIsLoading(true)
+    setGeneralError(null)
+    try {
+      await completeMfa(challenge.challengeToken, factorCode.trim())
+      setFactorCode("")
+    } catch (error) {
+      setGeneralError(error instanceof Error ? error.message : "Verification failed")
+    } finally { setIsLoading(false) }
+  }
+
+  if (challenge) return (
+    <div className="flex min-h-screen items-center justify-center bg-background p-4">
+      <Card className="w-full max-w-sm border-primary/20 shadow-xl">
+        <CardContent className="space-y-5 p-6">
+          <Lock className="h-8 w-8 text-primary" />
+          <h1 className="text-xl font-semibold">Verify your sign in</h1>
+          <p className="text-sm text-muted-foreground">Enter a fresh six-digit authenticator code or an unused recovery code. This request expires in five minutes.</p>
+          <form onSubmit={verifyFactor} className="space-y-4">
+            <label htmlFor="factor-code" className="text-sm font-medium">Authenticator or recovery code</label>
+            <Input id="factor-code" autoFocus autoComplete="one-time-code" maxLength={64} value={factorCode} onChange={(event) => setFactorCode(event.target.value)} disabled={isLoading} required />
+            {generalError && <p role="alert" className="text-sm text-destructive">{generalError}</p>}
+            <Button className="w-full" type="submit" disabled={isLoading || !factorCode.trim()}>{isLoading ? "Verifying…" : "Verify & Sign In"}</Button>
+            <Button className="w-full" type="button" variant="outline" disabled={isLoading} onClick={() => { setChallenge(null); setFactorCode(""); setGeneralError(null) }}>Return to sign in</Button>
+          </form>
+        </CardContent>
+      </Card>
+    </div>
+  )
 
   return (
     <div className="relative flex min-h-screen flex-col items-center justify-center bg-background p-4">
@@ -165,7 +239,7 @@ function LoginForm() {
           </div>
 
           {generalError && (
-            <div className="mx-6 mb-4 rounded-md bg-destructive/10 border border-destructive/20 px-4 py-3 text-sm text-destructive">
+            <div role="alert" className="mx-6 mb-4 rounded-md bg-destructive/10 border border-destructive/20 px-4 py-3 text-sm text-destructive">
               {generalError}
             </div>
           )}
@@ -254,6 +328,11 @@ function LoginForm() {
             </Button>
           </form>
 
+          {mode === "signin" && <Button type="button" variant="outline" className="mx-6 mb-6 w-[calc(100%-3rem)] gap-2" disabled={isLoading || ssoLoading !== null} onClick={() => void handlePasskey()}>
+            {ssoLoading === "passkey" ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <Fingerprint aria-hidden="true" className="h-4 w-4" />}
+            {ssoLoading === "passkey" ? "Waiting for passkey…" : "Sign in with a passkey"}
+          </Button>}
+
           <div className="px-6 pb-6">
             <div className="relative mb-4">
               <div className="absolute inset-0 flex items-center">
@@ -278,15 +357,26 @@ function LoginForm() {
                     onClick={() => handleSso(p.id)}
                   >
                     {ssoLoading === p.id ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
                     ) : (
-                      <span className="text-sm font-semibold">{p.name.charAt(0).toUpperCase()}</span>
+                      <span aria-hidden="true" className="text-sm font-semibold">{p.name.charAt(0).toUpperCase()}</span>
                     )}
                     {p.name}
                   </Button>
                 ))
               )}
             </div>
+            <form onSubmit={handleOrganizationSignIn} className="mt-5 space-y-3 border-t border-border pt-5">
+              <div className="space-y-2">
+                <label htmlFor="organization-id" className="text-sm font-medium">Organization ID</label>
+                <Input id="organization-id" autoComplete="off" maxLength={128} pattern={"[A-Za-z0-9_\\x2d]+"} value={organizationId} onChange={(event) => setOrganizationId(event.target.value)} disabled={isLoading || ssoLoading !== null} required />
+                <p className="text-xs text-muted-foreground">Use the ID shared by your organization owner for SAML sign in.</p>
+              </div>
+              <Button className="w-full gap-2" type="submit" variant="outline" disabled={isLoading || ssoLoading !== null || !organizationId.trim()}>
+                {ssoLoading === "saml" ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <Building2 aria-hidden="true" className="h-4 w-4" />}
+                Continue with organization
+              </Button>
+            </form>
           </div>
 
           <div className="border-t border-border px-6 py-4">

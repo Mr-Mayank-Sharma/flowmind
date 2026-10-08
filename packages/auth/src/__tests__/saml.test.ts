@@ -1,82 +1,33 @@
+import { X509Certificate } from "node:crypto";
 import { describe, it, expect } from "vitest";
 import { parseIdpMetadata } from "../strategies/saml";
+import { samlTestCertificate } from "./fixtures/saml";
 
-describe("SAML - parseIdpMetadata", () => {
-  it("parses valid SAML metadata correctly", () => {
-    const xml = `<?xml version="1.0"?>
-<EntityDescriptor entityID="https://idp.example.com">
-  <IDPSSODescriptor>
-    <SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.example.com/sso"/>
-    <SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.example.com/slo"/>
-    <KeyDescriptor>
-      <KeyInfo>
-        <X509Data>
-          <X509Certificate>MIIDazCCAlMCFQa0sG7X3xK7qF9kP7m5vL8R3j0=</X509Certificate>
-        </X509Data>
-      </KeyInfo>
-    </KeyDescriptor>
-  </IDPSSODescriptor>
-</EntityDescriptor>`;
+const certificate = samlTestCertificate.replace(/-----[^-]+-----|\s/g, "");
+const metadata = `<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" entityID="https://idp.example.com/entity">
+  <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.example.com/sso"/>
+    <md:KeyDescriptor use="signing"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>${certificate}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>
+  </md:IDPSSODescriptor>
+</md:EntityDescriptor>`;
 
-    const result = parseIdpMetadata(xml);
-    expect(result.entryPoint).toBe("https://idp.example.com/sso");
-    expect(result.logoutUrl).toBe("https://idp.example.com/slo");
-    expect(result.issuer).toBe("https://idp.example.com");
-    expect(result.cert).toBe("MIIDazCCAlMCFQa0sG7X3xK7qF9kP7m5vL8R3j0=");
+describe("SAML identity provider metadata", () => {
+  it("parses one namespaced redirect endpoint and valid signing certificate", () => {
+    expect(parseIdpMetadata(metadata)).toEqual({ entryPoint: "https://idp.example.com/sso", issuer: "https://idp.example.com/entity", cert: new X509Certificate(samlTestCertificate).toString() });
   });
 
-  it("throws on missing SingleSignOnService", () => {
-    const xml = `<?xml version="1.0"?>
-<EntityDescriptor entityID="https://idp.example.com">
-  <IDPSSODescriptor>
-    <SingleLogoutService Location="https://idp.example.com/slo"/>
-  </IDPSSODescriptor>
-</EntityDescriptor>`;
-
-    expect(() => parseIdpMetadata(xml)).toThrow("missing SingleSignOnService Location");
-  });
-
-  it("rejects completely invalid XML with XML parsing error", () => {
-    expect(() => parseIdpMetadata("not xml at all")).toThrow("XML parsing failed");
-  });
-
-  it("handles adversarial metadata with deeply nested entities", () => {
-    const xml = `<?xml version="1.0"?>
-<!DOCTYPE foo [
-  <!ENTITY xxe SYSTEM "file:///etc/passwd">
-]>
-<EntityDescriptor entityID="test">
-  <IDPSSODescriptor>
-    <SingleSignOnService Location="https://idp.example.com/sso"/>
-  </IDPSSODescriptor>
-</EntityDescriptor>`;
-
-    expect(() => parseIdpMetadata(xml)).not.toThrow();
-    const result = parseIdpMetadata(xml);
-    expect(result.entryPoint).toBe("https://idp.example.com/sso");
-  });
-
-  it("falls back to unknown-issuer when EntityDescriptor lacks entityID", () => {
-    const xml = `<?xml version="1.0"?>
-<EntityDescriptor>
-  <IDPSSODescriptor>
-    <SingleSignOnService Location="https://idp.example.com/sso"/>
-  </IDPSSODescriptor>
-</EntityDescriptor>`;
-
-    const result = parseIdpMetadata(xml);
-    expect(result.issuer).toBe("unknown-issuer");
-  });
-
-  it("handles missing certificate gracefully", () => {
-    const xml = `<?xml version="1.0"?>
-<EntityDescriptor entityID="https://idp.example.com">
-  <IDPSSODescriptor>
-    <SingleSignOnService Location="https://idp.example.com/sso"/>
-  </IDPSSODescriptor>
-</EntityDescriptor>`;
-
-    const result = parseIdpMetadata(xml);
-    expect(result.cert).toBeUndefined();
+  it.each([
+    ["non-XML", "not xml"],
+    ["DOCTYPE", `<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>${metadata}`],
+    ["missing issuer", metadata.replace('entityID="https://idp.example.com/entity"', "")],
+    ["missing certificate", metadata.replace(certificate, "")],
+    ["HTTP endpoint", metadata.replace("https://idp.example.com/sso", "http://idp.example.com/sso")],
+    ["wrong namespace", metadata.replace("urn:oasis:names:tc:SAML:2.0:metadata", "urn:attacker")],
+    ["wrong binding", metadata.replace("bindings:HTTP-Redirect", "bindings:HTTP-POST")],
+    ["duplicate endpoints", metadata.replace("</md:IDPSSODescriptor>", '<md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://other.example.com/sso"/></md:IDPSSODescriptor>')],
+    ["multiple entities", `<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata">${metadata}</md:EntitiesDescriptor>`],
+    ["oversized metadata", metadata + " ".repeat(131_073)],
+  ])("rejects %s without defaults or entity expansion", (_name, xml) => {
+    expect(() => parseIdpMetadata(xml)).toThrow("Invalid or ambiguous SAML identity provider metadata");
   });
 });

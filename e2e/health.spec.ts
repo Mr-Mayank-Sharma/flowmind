@@ -1,7 +1,7 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 test("API health endpoint returns ok", async ({ request }) => {
-  const resp = await request.get("http://localhost:3001/health");
+  const resp = await request.get(`${process.env.API_URL}/health`);
   expect(resp.ok()).toBe(true);
   const body = await resp.json();
   expect(body).toMatchObject({ status: "ok", version: "0.1.0" });
@@ -14,7 +14,8 @@ test("Login page loads and shows sign-in form", async ({ page }) => {
 });
 
 test("Metrics endpoint returns prometheus format", async ({ request }) => {
-  const resp = await request.get("http://localhost:3001/metrics");
+  expect((await request.get(`${process.env.API_URL}/metrics`)).status()).toBe(401);
+  const resp = await request.get(`${process.env.API_URL}/metrics`, { headers: { Authorization: `Bearer ${process.env.AGENT_API_KEY}` } });
   expect(resp.ok()).toBe(true);
   const text = await resp.text();
   expect(text).toContain("nodejs_version_info");

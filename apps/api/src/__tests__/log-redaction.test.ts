@@ -28,6 +28,10 @@ describe("isSecretField", () => {
       "passwordHash",
       "api_key",
       "STRIPE_SIGNATURE",
+      "SAMLResponse",
+      "saml_response",
+      "responseCiphertext",
+      "handoffToken",
     ]) {
       expect(isSecretField(name), name).toBe(true);
     }
@@ -142,6 +146,22 @@ describe("redactSecrets", () => {
 });
 
 describe("the logMethod hook", () => {
+  it("masks organization assertions, encrypted handoffs and opaque completion tokens", () => {
+    const { sink, logger } = collectingLogger();
+    logger.info({ req: { body: { SAMLResponse: "assertion-fixture", handoffToken: "handoff-fixture" } },
+      result: { samlResponse: "nested-assertion-fixture", responseCiphertext: "ciphertext-fixture" } }, "organization sign in");
+    for (const secret of ["assertion-fixture", "handoff-fixture", "ciphertext-fixture"]) expect(sink.lines[0]).not.toContain(secret);
+    expect(sink.lines[0]).toContain(REDACTED);
+  });
+
+  it("masks SAML proof fields in child bindings that bypass the log hook", () => {
+    const { sink, logger } = collectingLogger();
+    logger.child({ responseCiphertext: "ciphertext-fixture", handoffToken: "handoff-fixture",
+      req: { body: { SAMLResponse: "assertion-fixture", handoffToken: "body-handoff-fixture" } } }).info("organization sign in");
+    for (const secret of ["ciphertext-fixture", "handoff-fixture", "assertion-fixture"]) expect(sink.lines[0]).not.toContain(secret);
+    expect(sink.lines[0]).toContain(REDACTED);
+  });
+
   it("masks secrets in a structured log call", () => {
     const { sink, logger } = collectingLogger();
 

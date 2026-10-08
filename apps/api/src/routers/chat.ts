@@ -4,6 +4,8 @@ import { router, protectedProcedure } from "../middleware/trpc"
 import { chatService } from "../services"
 import { MessageRole } from "@flowmind/shared"
 import { getSessionEmitter, cleanupSessionEmitter } from "../services/session-emitters"
+import { inferenceModelSchema } from "../lib/llm-factory"
+import { providerIdSchema } from "../services/provider-credentials"
 
 export const chatRouter = router({
   sendMessage: protectedProcedure
@@ -11,7 +13,8 @@ export const chatRouter = router({
       sessionId: z.string(),
       content: z.string(),
       files: z.array(z.object({ url: z.string(), type: z.string() })).optional(),
-      model: z.string().optional(),
+      model: inferenceModelSchema.optional(),
+      provider: providerIdSchema.optional(),
       tools: z.array(z.string()).optional(),
     }))
     .mutation(async ({ input, ctx }) => {

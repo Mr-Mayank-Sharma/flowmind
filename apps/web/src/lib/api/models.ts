@@ -1,6 +1,11 @@
 import { tRPCQuery, tRPCMutation } from "./core"
 
 export interface OllamaModel {
+  id: string
+  providerId: "ollama"
+  provider: "ollama"
+  local: true
+  available: true
   name: string
   size: number
   modified: string
@@ -16,11 +21,40 @@ export interface RegistryModel {
   providerId: string
   context: number
   maxOutput: number
+  capabilities?: string[]
+}
+
+export interface ProviderCredentialStatus {
+  providerId: string
+  personalState: "missing" | "configured" | "unreadable"
+  source: "personal" | "operator" | "local" | "none"
+  executionSupport: "local" | "text" | "media" | "setup-required" | "unsupported"
+  hasKey: boolean
+  operatorFallbackEnabled: boolean
+}
+
+export interface ModelProvider extends ProviderCredentialStatus {
+  id: string
+  name: string
+  available: boolean
+  modelCount: number
+}
+
+export interface ModelSelection {
+  providerId: string
+  modelId: string
+}
+
+export interface ProviderModelsData {
+  providers: ModelProvider[]
+  localModels: OllamaModel[]
+  registryModels: RegistryModel[]
+  runtimeHealth: { online: boolean; status: string }
 }
 
 export const modelsApi = {
   list: () => tRPCQuery<OllamaModel[]>("models.list"),
-  getProviders: () => tRPCQuery<{ id: string; name: string; available: boolean; modelCount: number }[]>("models.getProviders"),
+  getProviders: () => tRPCQuery<ModelProvider[]>("models.getProviders"),
   listModels: (providerId?: string) =>
     tRPCQuery<RegistryModel[]>("toolsV2.listModels", providerId ? { providerId } : undefined),
   pullModel: (name: string) =>
@@ -32,5 +66,7 @@ export const modelsApi = {
   getRuntimeHealth: () => tRPCQuery<{ online: boolean; status: string }>("models.getRuntimeHealth"),
   setProviderKey: (providerId: string, apiKey: string) =>
     tRPCMutation<{ success: boolean }>("toolsV2.setProviderKey", { providerId, apiKey }),
-  getProviderKeys: () => tRPCQuery<{ providerId: string; hasKey: boolean }[]>("toolsV2.getProviderKeys"),
+  removeProviderKey: (providerId: string) =>
+    tRPCMutation<{ success: boolean }>("toolsV2.removeProviderKey", { providerId }),
+  getProviderKeys: () => tRPCQuery<ProviderCredentialStatus[]>("toolsV2.getProviderKeys"),
 }

@@ -120,7 +120,7 @@ describe("runAgentLoop", () => {
       systemPrompt: "",
       userMessage: "hello",
       tools: [],
-    })).rejects.toThrow("[LLM error: LLM is down]")
+    })).rejects.toThrow("LLM is down")
   })
 
   it("stops at maxIterations", async () => {
