@@ -98,6 +98,15 @@ def test_frozen_owner_and_target(monkeypatch):
         TrustedInferenceContext(user_id="alice", apiKey=SECRET)
 
 
+def test_service_alias_resolution_skips_invalid_higher_priority_alias(monkeypatch):
+    monkeypatch.setenv("AGENT_API_KEY", "bad\nkey")
+    monkeypatch.setenv("INTERNAL_API_KEY", SERVICE)
+    monkeypatch.delenv("INTERNAL_API_TOKEN", raising=False)
+    from src.inference_bridge import get_service_token
+
+    assert get_service_token() == SERVICE
+
+
 @pytest.mark.parametrize("alias", ["AGENT_API_KEY", "INTERNAL_API_KEY", "INTERNAL_API_TOKEN"])
 def test_service_aliases_and_strict_headers(monkeypatch, alias):
     for name in ("AGENT_API_KEY", "INTERNAL_API_KEY", "INTERNAL_API_TOKEN"):

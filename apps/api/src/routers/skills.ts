@@ -181,24 +181,32 @@ export const skillsRouter = router({
 
   run: protectedProcedure
     .input(z.object({
-      name: z.string(),
-      inputs: z.record(z.unknown()).default({}),
-    }))
+      skillId: z.string().optional(),
+      name: z.string().optional(),
+      inputs: z.record(z.unknown()).optional(),
+      args: z.record(z.unknown()).optional(),
+    }).refine((value) => Boolean(value.skillId || value.name), { message: "skillId or name is required" }))
     .mutation(async ({ input, ctx }) => {
-      const skill = await prisma.marketplaceSkill.findUnique({ where: { name: input.name } })
+      const skill = input.skillId
+        ? await prisma.marketplaceSkill.findUnique({ where: { id: input.skillId } })
+        : await prisma.marketplaceSkill.findUnique({ where: { name: input.name! } })
+      const requestedName = input.name ?? input.skillId ?? "unknown"
       if (!skill) {
-        throw new TRPCError({ code: "NOT_FOUND", message: `Skill "${input.name}" not found` })
+        throw new TRPCError({ code: "NOT_FOUND", message: `Skill "${requestedName}" not found` })
       }
 
       const manifest = skill.manifest as Record<string, unknown>
-      const runtime = manifest.runtime as string
-
+      const runtime = typeof manifest.runtime === "string" ? manifest.runtime : ""
       if (runtime === "sandboxed-js") {
+        const manifestName = typeof manifest.name === "string" ? manifest.name : skill.name
+        const installed = await prisma.skill.findFirst({
+          where: { userId: ctx.userId!, name: { in: [manifestName, skill.name] } },
+        })
+        if (!installed) throw new TRPCError({ code: "FORBIDDEN", message: "Install this skill before running it" })
         const { SkillEngine } = await import("@flowmind/skill-engine")
         const engine = new SkillEngine()
-        const inputStr = JSON.stringify(input.inputs)
-        const result = await engine.execute(skill.id, { userId: ctx.userId!, input: inputStr })
-        return result
+        const inputStr = JSON.stringify(input.inputs ?? input.args ?? {})
+        return engine.execute(installed.id, { userId: ctx.userId!, input: inputStr })
       }
 
       return { output: "Native runtime not supported via API", success: false, durationMs: 0 }

@@ -1,5 +1,5 @@
 import { validateExecutionContext, type PipelineNode, type ExecutionContext, type NodeRunner, type NodeOutput, type LLMProvider } from "./types"
-import { resolveValue, buildExpressionContext } from "./expressions"
+import { resolveValue, buildExpressionContext, evaluateRestrictedExpression, evaluateArithmeticExpression } from "./expressions"
 import { kindForNodeType } from "./types"
 import { getDirectPredecessors, getDownstreamNodes } from "./graph"
 import { runAgentLoop, InferenceProviderError, safeInferenceFailure, type AgentTool, type ProviderFacade, type CompletionRequest, type CompletionResult, type StreamCallbacks } from "@flowmind/llm-router"
@@ -8,6 +8,16 @@ import { runCodeSandboxed, sanitizeEnv } from "./code-sandbox"
 import { transform as applyTransform } from "./transform"
 
 import nodemailer from "nodemailer"
+
+function resolveInternalApiToken(env: NodeJS.ProcessEnv = process.env): string {
+  for (const name of ["AGENT_API_KEY", "INTERNAL_API_KEY", "INTERNAL_API_TOKEN"]) {
+    const value = env[name]
+    if (value?.trim() && !/\p{Cc}/u.test(value)) return value
+  }
+  return ""
+}
+
+const INTERNAL_API_TOKEN = resolveInternalApiToken()
 
 interface NodeInferenceTarget { model?: string; provider?: string }
 
@@ -242,10 +252,7 @@ const pipelineAgentTools: AgentTool[] = [
     async execute(args: Record<string, unknown>): Promise<string> {
       const expression = (args.expression as string) || (args.input as string) || ""
       try {
-        const sanitized = expression.replace(/[^0-9+\-*/.() ]/g, "")
-        const fn = new Function(`"use strict"; return (${sanitized})`)
-        const result = fn()
-        return String(result)
+        return String(evaluateArithmeticExpression(expression))
       } catch {
         return "[calculator error: invalid expression]"
       }
@@ -366,46 +373,8 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
   async databaseQuery(node, context) {
     const exprCtx = buildExpressionContext(context)
     const query = resolveValue(node.config.query ?? "", exprCtx) as string
-    const configuredConnection = (node.config.connectionString as string) ?? (node.config.url as string) ?? ""
-
-    if (configuredConnection) {
-      return {
-        query, rows: [], rowCount: 0,
-        error: "databaseQuery with a custom connection string is not supported. Use the server-configured DATABASE_URL instead.",
-        json: { query, rowCount: 0, rows: [], error: "custom connection string not supported" },
-      }
-    }
-
-    const connectionString = process.env.DATABASE_URL ?? ""
-    if (!connectionString) {
-      return { query, rows: [], rowCount: 0, error: "No server DATABASE_URL configured", json: { query, rowCount: 0, rows: [], error: "No database URL" } }
-    }
-
-    const guardError = assertSafeReadOnlySql(query)
-    if (guardError) {
-      return { query, rows: [], rowCount: 0, error: guardError, json: { query, rowCount: 0, rows: [], error: guardError } }
-    }
-
-    try {
-      const { Client } = await import("pg")
-      const client = new Client({ connectionString })
-      await client.connect()
-
-      try {
-        const result = await client.query(query)
-        return {
-          query,
-          rows: result.rows,
-          rowCount: result.rowCount ?? 0,
-          fields: result.fields?.map((f: any) => f.name) ?? [],
-          json: { query, rowCount: result.rowCount ?? 0, rows: result.rows },
-        }
-      } finally {
-        await client.end()
-      }
-    } catch (err: any) {
-      return { query, rows: [], rowCount: 0, error: err.message, json: { query, rowCount: 0, rows: [], error: err.message } }
-    }
+    if (!query.trim()) throw new Error("databaseQuery requires a query")
+    throw new Error("databaseQuery is disabled until a tenant-scoped database capability is configured")
   },
   async sendEmail(node, context) {
     const exprCtx = buildExpressionContext(context)
@@ -482,22 +451,23 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
     let error = ""
     if (webhookUrl) {
       try {
-        const res = await fetch(webhookUrl, {
+        const res = await fetchPublic(webhookUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ text: message }),
-          signal: AbortSignal.timeout(10_000),
+          timeoutMs: 10_000,
         })
         sent = res.ok
+        if (!res.ok) error = `Webhook returned HTTP ${res.status}`
       } catch (err) {
-        error = String(err)
+        error = err instanceof Error ? err.message : String(err)
       }
     }
 
     const apiUrl = process.env.APP_URL || "http://localhost:3001"
     if (!webhookUrl) {
       try {
-        const token = process.env.INTERNAL_API_TOKEN || ""
+        const token = INTERNAL_API_TOKEN
         const res = await fetch(`${apiUrl}/trpc/webhooks.ingest`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -553,15 +523,8 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
     const query = resolveValue(node.config.query ?? "", exprCtx) as string
     const file = resolveValue(node.config.file ?? "", exprCtx) as string
     const trimmed = query.trim()
-    if (!trimmed) return { query, file, rows: [], rowCount: 0, error: "sqliteQuery requires a query", json: { query, rowCount: 0, rows: [], error: "no query" } }
-    return {
-      query,
-      file,
-      rows: [],
-      rowCount: 0,
-      error: "sqliteQuery requires an owner-scoped workspace database adapter",
-      json: { query, rowCount: 0, rows: [], error: "workspace database adapter unavailable" },
-    }
+    if (!trimmed) throw new Error("sqliteQuery requires a query")
+    throw new Error("sqliteQuery is disabled until an owner-scoped workspace database adapter is configured")
   },
   async transform(node, context) {
     const exprCtx = buildExpressionContext(context)
@@ -591,7 +554,7 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
     }
 
     try {
-      const result = applyTransform({ mode: mode as never, input, mapping, select, rename, summary: summaryCfg })
+      const result = applyTransform({ mode: mode as never, input, mapping, select, rename, summary: summaryCfg, expressionContext: exprCtx })
       return { mode, input, result, json: { mode, result } }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
@@ -664,23 +627,22 @@ const actionRunners: Record<string, (node: PipelineNode, context: ExecutionConte
     const exprCtx = buildExpressionContext(context)
     const message = resolveValue(node.config.message ?? "", exprCtx) as string
     const conversationId = (node.config.conversationId as string) ?? ""
-    const apiKey = (node.config.apiKey as string) ?? process.env.OPENHUMAN_API_KEY ?? ""
-    const baseUrl = (node.config.baseUrl as string) ?? "https://api.openhuman.ai/v1"
-
-    if (!apiKey) return { error: "No OpenHuman API key configured", sent: false }
-
-    try {
-      const res = await fetch(`${baseUrl}/messages`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({ conversation_id: conversationId, message }),
-        signal: AbortSignal.timeout(15_000),
-      })
-      const data = await res.json() as Record<string, unknown>
-      return { sent: res.ok, conversationId, messageId: data.id, json: { sent: res.ok, conversationId, response: data } }
-    } catch (err) {
-      return { error: String(err), sent: false }
+    const configuredBaseUrl = node.config.baseUrl
+    if (configuredBaseUrl !== undefined && configuredBaseUrl !== "https://api.openhuman.ai/v1") {
+      throw new Error("openhumanMessage does not support pipeline-controlled baseUrl destinations")
     }
+    const apiKey = process.env.OPENHUMAN_API_KEY ?? ""
+    if (!apiKey) throw new Error("openhumanMessage is disabled because OPENHUMAN_API_KEY is not configured")
+
+    const res = await fetchPublic("https://api.openhuman.ai/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ conversation_id: conversationId, message }),
+      timeoutMs: 15_000,
+    })
+    if (!res.ok) throw new Error(`OpenHuman request failed with HTTP ${res.status}`)
+    const data = await res.json() as Record<string, unknown>
+    return { sent: true, conversationId, messageId: data.id, json: { sent: true, conversationId, response: data } }
   },
 }
 
@@ -694,7 +656,7 @@ const flowRunners: Record<string, (node: PipelineNode, context: ExecutionContext
   async switch(node, context) {
     const exprCtx = buildExpressionContext(context)
     const switchExpr = (node.config.expression as string) ?? "''"
-    const resolved = resolveValue(switchExpr, exprCtx) as string
+    const resolved = evaluateRestrictedExpression(switchExpr, exprCtx)
     const cases = ((node.config.cases as string) ?? "default").split(",").map((c: string) => c.trim())
     return { expression: switchExpr, value: resolved, cases, json: { expression: switchExpr, value: resolved, cases } }
   },
@@ -739,9 +701,9 @@ const flowRunners: Record<string, (node: PipelineNode, context: ExecutionContext
     // entry instead of failing the whole fork (other branches still complete).
     const settled = await Promise.allSettled(
       itemList.map(async (item, idx) => {
-        context.variables["$branch.index"] = idx
-        context.variables["$branch.item"] = item
-        const outputs = await context.executeSubgraph!(downstreamIds)
+        const outputs = await context.executeSubgraph!(downstreamIds, {
+          $branch: { index: idx, item },
+        })
         return { branchIndex: idx, item, status: "completed" as const, outputs: serialize(outputs) }
       }),
     )
@@ -801,13 +763,11 @@ const flowRunners: Record<string, (node: PipelineNode, context: ExecutionContext
 
     const results: Array<{ index: number; item: unknown; outputs?: Record<string, unknown>; error?: string }> = []
     for (let i = 0; i < items.length; i++) {
-      context.variables["$loop.index"] = i
-      context.variables["$loop.item"] = items[i]
-      context.variables["$loop.total"] = items.length
-
       if (downstreamIds.length > 0 && context.executeSubgraph) {
         try {
-          const outputs = await context.executeSubgraph(downstreamIds)
+          const outputs = await context.executeSubgraph(downstreamIds, {
+            $loop: { index: i, item: items[i], total: items.length },
+          })
           results.push({ index: i, item: items[i], outputs: serialize(outputs) })
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
@@ -859,13 +819,8 @@ const flowRunners: Record<string, (node: PipelineNode, context: ExecutionContext
   },
 }
 
-function evaluateSimpleCondition(condition: string, ctx: { $json: Record<string, unknown> }): boolean {
-  try {
-    const fn = new Function("$json", `"use strict"; return Boolean(${condition})`)
-    return fn(ctx.$json)
-  } catch {
-    return condition === "true" || condition === "1"
-  }
+function evaluateSimpleCondition(condition: string, exprCtx: ReturnType<typeof buildExpressionContext>): boolean {
+  return Boolean(evaluateRestrictedExpression(condition, exprCtx))
 }
 
 const NON_READONLY_SQL = /^\s*(create|alter|drop|truncate|grant|revoke|insert|update|delete|merge|call|copy|vacuum|reindex|comment|do|import|prepare|execute|create\s+procedure|create\s+function)\b/i
@@ -889,19 +844,20 @@ const integrationRunners: Record<string, (node: PipelineNode, context: Execution
     const exprCtx = buildExpressionContext(context)
     const action = resolveValue(node.config.action ?? "execute", exprCtx) as string
     const config = node.config as Record<string, unknown>
+    const resolvedConfig = resolveValue(config, exprCtx) as Record<string, unknown>
 
     if (provider === "slack" || provider === "discord" || provider === "telegram" || provider === "whatsapp" || provider === "email") {
       try {
         const channelPayload = {
           channel: provider,
           action,
-          channelId: config.channelId ?? "",
-          message: config.message ?? JSON.stringify(predecessorData),
-          ...config,
+          channelId: resolvedConfig.channelId ?? "",
+          message: resolvedConfig.message ?? JSON.stringify(predecessorData),
+          ...resolvedConfig,
         }
 
         const apiUrl = process.env.APP_URL || "http://localhost:3001"
-        const token = process.env.INTERNAL_API_TOKEN || ""
+        const token = INTERNAL_API_TOKEN
         const res = await fetch(`${apiUrl}/trpc/webhooks.ingest`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -970,7 +926,7 @@ export function getRunner(nodeType: string): ((node: PipelineNode, context: Exec
         const engine = new SkillEngine()
         const predecessorData = predecessorsInput(node, context)
         const inputStr = JSON.stringify(predecessorData)
-        const result = await engine.execute(skillId, { userId: "system", input: inputStr })
+        const result = await engine.execute(skillId, { userId: context.ownerContext.ownerId, input: inputStr })
         return JSON.parse(result.output)
       } catch (err) {
         return { error: `Skill "${skillName}" failed: ${err instanceof Error ? err.message : String(err)}` }

@@ -106,7 +106,9 @@ export function InspectorPanel({
     if (selectedNode) {
       setLabel((selectedNode.data?.label as string) || "")
       setDescription((selectedNode.data?.config as Record<string, unknown>)?.description as string || "")
-      setConfigValues((selectedNode.data?.config as Record<string, unknown>)?.values as Record<string, string> || {})
+      const config = (selectedNode.data?.config as Record<string, unknown>) || {}
+      const { values: _legacyValues, ...canonicalConfig } = config
+      setConfigValues(canonicalConfig as Record<string, string>)
       setTestOutput((selectedNode.data as any)?.lastOutput ?? null)
     }
   }, [selectedNode])
@@ -126,9 +128,10 @@ export function InspectorPanel({
       const updated = { ...configValues, [key]: value }
       setConfigValues(updated)
       if (selectedNode) {
+        const { values: _legacyValues, ...canonicalConfig } = (selectedNode.data?.config as Record<string, unknown> || {})
         onUpdateNode(selectedNode.id, {
           ...selectedNode.data,
-          config: { ...(selectedNode.data?.config as Record<string, unknown> || {}), values: updated, description },
+          config: { ...canonicalConfig, ...updated, description },
         })
       }
     },
@@ -227,9 +230,10 @@ export function InspectorPanel({
               onChange={(e) => {
                 setDescription(e.target.value)
                 if (selectedNode) {
+                  const { values: _legacyValues, ...canonicalConfig } = (selectedNode.data?.config as Record<string, unknown> || {})
                   onUpdateNode(selectedNode.id, {
                     ...selectedNode.data,
-                    config: { ...(selectedNode.data?.config as Record<string, unknown> || {}), description: e.target.value, values: configValues },
+                    config: { ...canonicalConfig, ...configValues, description: e.target.value },
                   })
                 }
               }}
@@ -287,7 +291,6 @@ export function InspectorPanel({
                   <p className="font-medium text-foreground">Expression Reference</p>
                   <p><code className="text-primary">{`{{ $json.field }}`}</code> — Access pipeline data</p>
                   <p><code className="text-primary">{`{{ $node.nodeId.output }}`}</code> — Another node&apos;s output</p>
-                  <p><code className="text-primary">{`{{ $env.VAR }}`}</code> — Environment variable</p>
                   <p><code className="text-primary">{`{{ $now }}`}</code> — Current timestamp</p>
                   <p><code className="text-primary">{`{{ $run.id }}`}</code> — Run metadata</p>
                 </div>

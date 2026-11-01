@@ -152,7 +152,7 @@ def test_unmapped_webhook_owner_cannot_become_cloud_capable(monkeypatch, caplog)
         raise AssertionError("Webhook must not call the cloud bridge")
 
     fixture_transport(monkeypatch, handler)
-    response = TestClient(app).post("/webhook/ingest", json={"channel": "generic", "payload": {"text": "hello", "userId": "alice", "provider": "openai", "model": "gpt-4o"}})
+    response = TestClient(app).post("/webhook/ingest", headers={"x-internal-token": SERVICE}, json={"channel": "generic", "payload": {"text": "hello", "userId": "alice", "provider": "openai", "model": "gpt-4o"}})
     assert response.status_code == 500 and not requests
     assert SECRET not in response.text + caplog.text
 
@@ -250,6 +250,7 @@ def test_local_cache_metadata_requires_configuration_and_weights(monkeypatch, tm
 
 
 def test_unmapped_webhook_preserves_keyless_installed_ollama(monkeypatch):
+    monkeypatch.setenv("AGENT_API_KEY", SERVICE)
     monkeypatch.setenv("OPENAI_API_KEY", SECRET)
     calls = []
 
@@ -265,7 +266,7 @@ def test_unmapped_webhook_preserves_keyless_installed_ollama(monkeypatch):
         return httpx.Response(200, content='{"message":{"content":"Local answer"},"done":true}\n')
 
     fixture_transport(monkeypatch, handler)
-    response = TestClient(app).post("/webhook/ingest", json={"channel": "generic", "payload": {"text": "hello", "userId": "alice"}})
+    response = TestClient(app).post("/webhook/ingest", headers={"x-internal-token": SERVICE}, json={"channel": "generic", "payload": {"text": "hello", "userId": "alice"}})
     assert response.status_code == 200 and response.json()["reply"] == "Local answer"
     assert not any("internal/llm" in url for url in calls)
 

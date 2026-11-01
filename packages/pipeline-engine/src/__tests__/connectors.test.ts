@@ -27,14 +27,14 @@ describe("sqliteQuery node", () => {
 
   it("fails closed without an owner-scoped database adapter", async () => {
     const result = await executeNode(node({ file: "test.db", query: "SELECT 1" }), makeContext())
-    const out = result.output as any
-    expect(out.rowCount).toBe(0)
-    expect(out.error).toMatch(/workspace database adapter/i)
+    expect(result.error).toMatch(/workspace database adapter/i)
+    expect(result.output).toMatchObject({ error: expect.stringMatching(/workspace database adapter/i) })
   })
 
   it("does not infer a host database path from caller input", async () => {
     const result = await executeNode(node({ file: "../outside.db", query: "SELECT 1" }), makeContext())
-    expect((result.output as any).error).toMatch(/workspace database adapter/i)
+    expect(result.error).toMatch(/workspace database adapter/i)
+    expect(result.output).toMatchObject({ error: expect.stringMatching(/workspace database adapter/i) })
   })
 })
 

@@ -120,7 +120,7 @@ The API's CORS allow-list includes `APP_URL`, plus `http://localhost:3000` hardc
 `start-dev.sh` and (via `install.sh` on Linux) `flowmind.sh` start single pieces:
 
 - `scripts/backup.sh` — DB/artifact backup helper
-- `start-dev.sh` — **web only**, hardcoded to `/home/mayanksharma/Desktop/flowmind`; kill :3000 then start `pnpm --filter @flowmind/web dev --port 3000`. Not portable.
+- `start-dev.sh` — starts the API, agent runtime, and web from the repository directory, binds the web to `WEB_PORT` (default `3000`), generates a local internal token when absent, and only cleans up the three child processes it started. Logs are `/tmp/flowmind-api.log`, `/tmp/flowmind-agent.log`, and `/tmp/flowmind-web.log`.
 - `install.sh` — full Linux provisioner; writes systemd units `flowmind-api.service` (:3001), `flowmind-web.service` (:3000), `flowmind-runtime.service` (:8001) plus `flowmind.sh` / `flowmind-desktop.sh` launchers. It bakes `DATABASE_URL=...:5432/...` into the API unit — **you must edit the unit to your local Postgres port** (5433 on this box) or export `DATABASE_URL` in the service `Environment=`.
 
 > No `run-api.bat`, `run-agent-runtime.bat`, or `boot-web-standalone.ps1` exists anywhere in this repo today. The only infra launcher is `infra/scripts/start-native-infra.ps1` (Redis + Qdrant). Prefer plain `pnpm dev` + `uvicorn` over ad-hoc scripts; `.env` should be the single source of connection strings rather than baked ports in a launcher.

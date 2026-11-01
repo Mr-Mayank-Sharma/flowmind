@@ -3,6 +3,7 @@ import * as path from "path"
 import * as fs from "fs"
 import * as dotenv from "dotenv"
 import { logger } from "../infrastructure";
+import { resolveInternalApiToken } from "./internal-auth";
 
 const candidateEnvPaths = [
   path.resolve(process.cwd(), ".env"),
@@ -40,7 +41,7 @@ const rawEnv = {
   alibabaKey: process.env.ALIBABA_API_KEY || process.env.ALIBABA_KEY,
   huggingfaceKey: process.env.HF_TOKEN,
   allowOperatorInferenceFallback: process.env.ALLOW_OPERATOR_INFERENCE_FALLBACK,
-  internalApiKey: process.env.AGENT_API_KEY || process.env.INTERNAL_API_KEY || process.env.INTERNAL_API_TOKEN,
+  internalApiKey: resolveInternalApiToken(),
   databaseUrl: process.env.DATABASE_URL,
   jwtSecret: process.env.JWT_SECRET,
   redisUrl: process.env.REDIS_URL,

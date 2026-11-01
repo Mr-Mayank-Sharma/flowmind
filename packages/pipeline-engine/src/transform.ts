@@ -1,4 +1,4 @@
-import { evaluateExpression } from "./expressions"
+import { evaluateExpression, evaluateRestrictedExpression, type ExpressionContext } from "./expressions"
 
 export type TransformMode = "map" | "select" | "rename" | "summary"
 
@@ -9,16 +9,16 @@ export interface TransformConfig {
   select?: string[]
   rename?: Record<string, string>
   summary?: Record<string, Record<string, unknown>>
+  expressionContext?: ExpressionContext
 }
 
-function resolveValue(value: unknown, source: Record<string, unknown>): unknown {
-  if (typeof value === "string") {
-    if (value.startsWith("$json")) return evaluateExpression(value.trim(), { $json: source } as never)
-    if (value.startsWith("{{") && value.endsWith("}}")) {
-      const inner = value.slice(2, -2).trim()
-      const result = evaluateExpression(inner, { $json: source } as never)
-      return result ?? value
-    }
+function resolveValue(value: unknown, source: Record<string, unknown>, expressionContext?: ExpressionContext): unknown {
+  if (typeof value !== "string") return value
+  if (value.startsWith("$json")) return expressionContext ? evaluateRestrictedExpression(value.trim(), expressionContext) : evaluateExpression(value.trim(), { $json: source } as never)
+  if (value.startsWith("{{") && value.endsWith("}}")) {
+    const inner = value.slice(2, -2).trim()
+    const result = expressionContext ? evaluateRestrictedExpression(inner, expressionContext) : evaluateExpression(inner, { $json: source } as never)
+    return result ?? value
   }
   return value
 }
@@ -37,12 +37,12 @@ function getPath(value: unknown, path: string): unknown {
   return current
 }
 
-function mapItems(items: unknown[], mapping: Record<string, unknown>): Record<string, unknown>[] {
+function mapItems(items: unknown[], mapping: Record<string, unknown>, expressionContext?: ExpressionContext): Record<string, unknown>[] {
   return items.map((item) => {
     const record = (typeof item === "object" && item !== null ? item : { value: item }) as Record<string, unknown>
     const out: Record<string, unknown> = {}
     for (const [key, expr] of Object.entries(mapping)) {
-      const resolved = resolveValue(expr, record)
+      const resolved = resolveValue(expr, record, expressionContext)
       out[key] = typeof resolved === "string" && resolved.startsWith("$json")
         ? getPath(item, resolved.slice(5))
         : resolved
@@ -115,8 +115,8 @@ export function transform<const T extends TransformConfig>(config: T): unknown {
   switch (mode) {
     case "map": {
       const mapping = (config.mapping ?? {}) as Record<string, unknown>
-      if (items.length === 1) return mapItems(items, mapping)[0] ?? {}
-      return mapItems(items, mapping)
+      if (items.length === 1) return mapItems(items, mapping, config.expressionContext)[0] ?? {}
+      return mapItems(items, mapping, config.expressionContext)
     }
     case "select": {
       const keys = (config.select ?? []) as string[]

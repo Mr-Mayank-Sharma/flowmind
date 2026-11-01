@@ -38,6 +38,7 @@ import { registerBrowserSecurity } from "./plugins/browser-security";
 import { registerSamlRoutes } from "./plugins/saml";
 import { registerInternalInference } from "./plugins/internal-inference";
 import { registerInternalTools } from "./plugins/internal-tools";
+import { config } from "./lib/config";
 
 const SENTRY_DSN = process.env.SENTRY_DSN;
 if (SENTRY_DSN) {
@@ -145,10 +146,10 @@ async function main() {
 
   collectDefaultMetrics();
 
-  const INTERNAL_TOKEN = process.env.AGENT_API_KEY || process.env.INTERNAL_API_KEY
+  const INTERNAL_TOKEN = config.internalApiKey
   const requireInternalAuth = (req: { headers: Record<string, string | string[] | undefined> }): boolean => {
     if (!INTERNAL_TOKEN) {
-      server.log.warn("Internal API token (AGENT_API_KEY/INTERNAL_API_KEY) is not configured; /api/internal/* endpoints are denied")
+      server.log.warn("Internal API token (AGENT_API_KEY/INTERNAL_API_KEY/INTERNAL_API_TOKEN) is not configured; /api/internal/* endpoints are denied")
       return false
     }
     const provided = req.headers["x-internal-token"] ?? req.headers.authorization
@@ -158,7 +159,7 @@ async function main() {
   const requireMetricsAuth = (req: { headers: Record<string, string | string[] | undefined> }): boolean => {
     if (!INTERNAL_TOKEN) {
       if (process.env.NODE_ENV === "production") {
-        server.log.warn("Metrics token (AGENT_API_KEY/INTERNAL_API_KEY) is not configured; /metrics denied in production")
+        server.log.warn("Metrics token (AGENT_API_KEY/INTERNAL_API_KEY/INTERNAL_API_TOKEN) is not configured; /metrics denied in production")
         return false
       }
       return true

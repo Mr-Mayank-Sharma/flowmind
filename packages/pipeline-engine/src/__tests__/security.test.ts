@@ -152,6 +152,25 @@ describe("fetchPublic", () => {
     expect(res.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("does not forward secret headers across a public redirect", async () => {
+    mocks.dnsLookup.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://other.example/final" } }))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchPublic("https://public.example/start", {
+      headers: { Authorization: "Bearer process-secret", Cookie: "session-secret", "X-Trace": "safe" },
+    });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "https://other.example/final", expect.any(Object));
+    const redirectedHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Headers;
+    expect(redirectedHeaders.get("authorization")).toBeNull();
+    expect(redirectedHeaders.get("cookie")).toBeNull();
+    expect(redirectedHeaders.get("x-trace")).toBe("safe");
+  });
 });
 
 describe("runCodeSandboxed", () => {
@@ -182,49 +201,11 @@ describe("runCodeSandboxed", () => {
 });
 
 describe("databaseQuery runner", () => {
-  it("blocks a custom connection string without constructing a pg client", async () => {
-    const runner = getRunner("databaseQuery")!;
-    const result = await runner(dbNode({ query: "SELECT 1", connectionString: "postgres://evil" }), makeContext());
-
-    expect(result).toMatchObject({ rows: [], rowCount: 0 });
-    expect((result as { error: string }).error).toContain("custom connection string is not supported");
-    expect(mocks.PgClient.instances.length).toBe(0);
-  });
-
-  it("requires a server-configured DATABASE_URL", async () => {
-    const runner = getRunner("databaseQuery")!;
-    const result = await runner(dbNode({ query: "SELECT 1" }), makeContext());
-
-    expect((result as { error: string }).error).toContain("No server DATABASE_URL configured");
-    expect(mocks.PgClient.instances.length).toBe(0);
-  });
-
-  it("permits only single read-only statements", async () => {
-    process.env.DATABASE_URL = "postgres://user:pass@db.internal:5432/flowmind";
-    const runner = getRunner("databaseQuery")!;
-
-    const multi = (await runner(dbNode({ query: "SELECT 1; SELECT 2" }), makeContext())) as { error: string };
-    const dml = (await runner(dbNode({ query: "INSERT INTO users (id) VALUES (1)" }), makeContext())) as { error: string };
-    const empty = (await runner(dbNode({ query: "" }), makeContext())) as { error: string };
-
-    expect(multi.error).toContain("single statement");
-    expect(dml.error).toContain("read-only SELECT");
-    expect(empty.error).toContain("requires a query");
-    expect(mocks.PgClient.instances.length).toBe(0);
-  });
-
-  it("executes a safe SELECT against the pg client", async () => {
-    process.env.DATABASE_URL = "postgres://user:pass@db.internal:5432/flowmind";
-    mocks.setQueryResult({ rows: [{ id: 1 }], rowCount: 1, fields: [{ name: "id" }] });
-
-    const runner = getRunner("databaseQuery")!;
-    const result = await runner(dbNode({ query: "SELECT id FROM users" }), makeContext());
-
-    expect(result).toMatchObject({ rows: [{ id: 1 }], rowCount: 1 });
-    expect(mocks.PgClient.instances.length).toBe(1);
-    expect(mocks.PgClient.instances[0]!.opts).toEqual({ connectionString: process.env.DATABASE_URL });
-    expect(mocks.PgClient.instances[0]!.connect).toHaveBeenCalledTimes(1);
-    expect(mocks.PgClient.instances[0]!.query).toHaveBeenCalledWith("SELECT id FROM users");
-    expect(mocks.PgClient.instances[0]!.end).toHaveBeenCalledTimes(1);
-  });
-});
+  it("fails closed without constructing a client or using a tenant-supplied connection", async () => {
+    process.env.DATABASE_URL = "postgres://server-secret@db.internal:5432/flowmind"
+    const runner = getRunner("databaseQuery")!
+    await expect(runner(dbNode({ query: "SELECT 1", connectionString: "postgres://tenant-controlled" }), makeContext()))
+      .rejects.toThrow(/disabled/i)
+    expect(mocks.PgClient.instances.length).toBe(0)
+  })
+})

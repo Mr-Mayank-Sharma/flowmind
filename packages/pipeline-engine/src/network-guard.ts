@@ -151,12 +151,13 @@ export async function fetchPublic(targetUrl: string, options: SafeFetchOptions =
   const timeoutMs = options.timeoutMs ?? 10_000
   const maxRedirects = options.maxRedirects ?? 5
   let current = targetUrl
+  const requestHeaders = new Headers(options.headers)
 
   for (let redirectCount = 0; ; redirectCount++) {
     await assertPublicHttpUrl(current)
     const res = await fetch(current, {
       method: options.method ?? "GET",
-      headers: options.headers,
+      headers: requestHeaders,
       body: options.body,
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
@@ -166,7 +167,15 @@ export async function fetchPublic(targetUrl: string, options: SafeFetchOptions =
       const location = res.headers.get("location")
       if (!location) return res
       if (redirectCount >= maxRedirects) throw new BlockedUrlError("Too many redirects")
-      current = new URL(location, current).toString()
+      const nextUrl = new URL(location, current)
+      const currentUrl = new URL(current)
+      if (nextUrl.origin !== currentUrl.origin) {
+        if (options.body !== undefined) throw new BlockedUrlError("Cross-origin redirects cannot forward a request body")
+        for (const name of Array.from(requestHeaders.keys())) {
+          if (/authorization|cookie|secret|token|api[-_]?key|credential/i.test(name)) requestHeaders.delete(name)
+        }
+      }
+      current = nextUrl.toString()
       continue
     }
     return res

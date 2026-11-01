@@ -155,6 +155,7 @@ export class SkillEngine {
     const start = Date.now()
     const skill = await prisma.skill.findUnique({ where: { id: skillId } })
     if (!skill) throw new Error(`Skill ${skillId} not found`)
+    if (skill.userId !== context.userId) throw new Error("You can only execute skills you own")
     if (!skill.isActive) throw new Error(`Skill ${skill.name} is disabled`)
 
     try {

@@ -2,6 +2,7 @@
 
 import { useParams } from "next/navigation"
 import { useState } from "react"
+import { useAuth } from "@/hooks/use-auth"
 import Link from "next/link"
 import { ArrowLeft, LayoutDashboard, Cuboid, BarChart3 } from "lucide-react"
 import { cn } from "@/lib/utils"
@@ -21,6 +22,12 @@ export default function FrameworkDetailPage() {
   const params = useParams()
   const frameworkId = params.id as string
   const [activeTab, setActiveTab] = useState<TabId>("overview")
+  const { user, isLoading } = useAuth()
+  const canManageModels = user?.role === "ADMIN" || user?.role === "SUPER_ADMIN"
+
+  if (!isLoading && !canManageModels) {
+    return <div className="min-h-screen bg-background p-6"><p className="text-sm text-muted-foreground">Administrator access is required to manage local models.</p></div>
+  }
 
   return (
     <div className="min-h-screen bg-background">

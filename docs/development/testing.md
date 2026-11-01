@@ -85,3 +85,9 @@ Both must be **0 errors**. `pnpm typecheck` (root, via Turborepo) checks every p
 - Follow the existing vitest `describe`/`it` pattern in the package you're editing.
 - New behavior should ship with a test that exercises the failure path as well as the happy path — the repo is strict about the honest-failure philosophy (see `docs/development/contribution.md`).
 - Security invariants have dedicated suites (SSRF guard in `pipeline-engine/security.test.ts`, MCP security, sandbox). If you touch those invariants, extend those files.
+
+## Local toolchain notes
+
+The pipeline and API tests import `isolated-vm@7.0.0`. On this machine Node `v22.23.3` uses ABI `127`, but the installed package has no matching native prebuild. The package rebuild script also fails here because its parallel make invocation races while creating dependency files. Do not bypass the sandbox or change the locked dependency. A safe local workaround is a serial build of the checked-out dependency: `IVM_DIR=$(readlink -f node_modules/.pnpm/isolated-vm@7.0.0/node_modules/isolated-vm); cd "$IVM_DIR"; node /path/to/node-gyp/bin/node-gyp.js rebuild --release --jobs 1`, using the repository's installed `node-gyp` path. Then rerun `pnpm test`.
+
+The Python runtime tests use `python -m pytest -q` from `packages/agent-runtime`; the suite now uses `StreamingResponse` for chat SSE so each `TestClient` gets an independent event-loop lifecycle.

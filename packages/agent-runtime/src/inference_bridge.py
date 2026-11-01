@@ -66,7 +66,7 @@ def require_inference_chunk(chunk: StreamChunk) -> None:
 def get_service_token() -> str:
     for name in ("AGENT_API_KEY", "INTERNAL_API_KEY", "INTERNAL_API_TOKEN"):
         token = os.environ.get(name, "")
-        if token:
+        if token.strip() and not _has_controls(token):
             return token
     return ""
 

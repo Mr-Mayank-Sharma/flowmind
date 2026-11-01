@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import time
@@ -12,7 +13,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
 
@@ -41,12 +42,10 @@ app.add_middleware(
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    # /health and /webhook/* are public: the API is the trusted ingress for
-    # webhooks (it validates channel secrets before forwarding), and Meta's
-    # verification handshake must be reachable without a bearer token.
-    if request.url.path == "/health" or request.url.path.startswith("/webhook/"):
-        return await call_next(request)
-    if not get_service_token() and request.url.path not in ("/chat/send", "/chat/stream"):
+    # Health is the only unauthenticated runtime endpoint. Every operational,
+    # model, knowledge, chat, and webhook request requires the configured token;
+    # a missing token therefore fails closed instead of becoming an auth bypass.
+    if request.url.path == "/health":
         return await call_next(request)
     if not has_service_authorization(request.scope["headers"]):
         return JSONResponse(status_code=401, content={"detail": {"code": "UNAUTHORIZED", "message": "Service authentication is required."}})
@@ -193,22 +192,49 @@ KNOWLEDGE_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "knowledg
 
 _knowledge_store: dict[str, list[dict]] = {}  # user_id -> [{id, content, embedding, metadata}]
 
-def _load_knowledge():
+def _load_knowledge() -> None:
     global _knowledge_store
+    if not os.path.exists(KNOWLEDGE_FILE):
+        return
     try:
-        if os.path.exists(KNOWLEDGE_FILE):
-            with open(KNOWLEDGE_FILE) as f:
-                _knowledge_store = json.load(f)
-    except Exception:
-        _knowledge_store = {}
+        with open(KNOWLEDGE_FILE) as file:
+            loaded = json.load(file)
+    except Exception as error:
+        raise RuntimeError("Knowledge store could not be read") from error
+    if not isinstance(loaded, dict) or any(not isinstance(value, list) for value in loaded.values()):
+        raise RuntimeError("Knowledge store has an invalid shape")
+    for documents in loaded.values():
+        for document in documents:
+            if (
+                not isinstance(document, dict)
+                or not isinstance(document.get("id"), str)
+                or not isinstance(document.get("content"), str)
+                or not isinstance(document.get("embedding"), list)
+                or not isinstance(document.get("metadata", {}), dict)
+            ):
+                raise RuntimeError("Knowledge store has an invalid document")
+    _knowledge_store = loaded
 
-def _save_knowledge():
+def _save_knowledge() -> None:
+    os.makedirs(os.path.dirname(KNOWLEDGE_FILE), exist_ok=True)
+    temporary_file = f"{KNOWLEDGE_FILE}.tmp"
     try:
-        os.makedirs(os.path.dirname(KNOWLEDGE_FILE), exist_ok=True)
-        with open(KNOWLEDGE_FILE, "w") as f:
-            json.dump(_knowledge_store, f)
+        with open(temporary_file, "w") as file:
+            json.dump(_knowledge_store, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_file, KNOWLEDGE_FILE)
     except Exception:
-        pass
+        try:
+            os.unlink(temporary_file)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _restore_knowledge(snapshot: dict[str, list[dict]]) -> None:
+    _knowledge_store.clear()
+    _knowledge_store.update(snapshot)
 
 _load_knowledge()
 
@@ -237,9 +263,10 @@ def _cosine_sim(a: list[float], b: list[float]) -> float:
 
 async def _get_embedding(text: str) -> list[float]:
     try:
+        base_url = os.environ.get("OLLAMA_BASE_URL", os.environ.get("OLLAMA_URL", "http://localhost:11434")).rstrip("/")
         async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.post("http://localhost:11434/api/embeddings", json={
-                "model": "all-minilm",
+            r = await client.post(f"{base_url}/api/embeddings", json={
+                "model": os.environ.get("EMBEDDING_MODEL", "all-minilm"),
                 "prompt": text,
             })
             data = r.json()
@@ -248,18 +275,19 @@ async def _get_embedding(text: str) -> list[float]:
         return []
 
 class IndexRequest(BaseModel):
-    user_id: str = Field(max_length=128)
-    doc_id: str = Field(max_length=256)
+    user_id: str = Field(min_length=1, max_length=128)
+    doc_id: str = Field(min_length=1, max_length=256)
     content: str = Field(max_length=50000)
     metadata: dict = {}
 
 class SearchRequest(BaseModel):
-    user_id: str = Field(max_length=128)
+    user_id: str = Field(min_length=1, max_length=128)
     query: str = Field(max_length=5000)
     top_k: int = Field(default=5, ge=1, le=50)
 
 @app.post("/knowledge/index")
 async def index_document(body: IndexRequest) -> dict:
+    snapshot = copy.deepcopy(_knowledge_store)
     engine = _get_vector_engine()
     if engine is not None:
         await engine.ingest(body.user_id, [{
@@ -270,15 +298,20 @@ async def index_document(body: IndexRequest) -> dict:
         }])
     embedding = await _get_embedding(body.content)
     store = _knowledge_store.setdefault(body.user_id, [])
-    # Remove existing doc with same id
-    store[:] = [d for d in store if d.get("id") != body.doc_id]
+    store[:] = [document for document in store if document.get("id") != body.doc_id]
     store.append({
         "id": body.doc_id,
         "content": body.content,
         "embedding": embedding,
         "metadata": body.metadata,
     })
-    _save_knowledge()
+    try:
+        _save_knowledge()
+    except Exception:
+        _restore_knowledge(snapshot)
+        if engine is not None:
+            await engine.delete_by_document(body.user_id, body.doc_id)
+        raise
     return {"indexed": True, "doc_id": body.doc_id, "chunks": 1, "embedding_length": len(embedding)}
 
 @app.post("/knowledge/search")
@@ -320,9 +353,28 @@ async def search_knowledge(body: SearchRequest) -> list[dict]:
 
 @app.post("/knowledge/delete")
 async def delete_knowledge(body: IndexRequest) -> dict:
+    snapshot = copy.deepcopy(_knowledge_store)
+    engine = _get_vector_engine()
+    if engine is not None:
+        await engine.delete_by_document(body.user_id, body.doc_id)
     store = _knowledge_store.get(body.user_id, [])
-    store[:] = [d for d in store if d.get("id") != body.doc_id]
-    _save_knowledge()
+    store[:] = [document for document in store if document.get("id") != body.doc_id]
+    if not store:
+        _knowledge_store.pop(body.user_id, None)
+    try:
+        _save_knowledge()
+    except Exception:
+        _restore_knowledge(snapshot)
+        if engine is not None:
+            previous = next((document for document in snapshot.get(body.user_id, []) if document.get("id") == body.doc_id), None)
+            if previous is not None:
+                await engine.ingest(body.user_id, [{
+                    "id": body.doc_id,
+                    "content": previous.get("content", ""),
+                    "source": "upload",
+                    "metadata": previous.get("metadata", {}),
+                }])
+        raise
     return {"deleted": True, "doc_id": body.doc_id}
 
 # ── LLM Generation (for pipeline node runners) ──────────────────────
@@ -373,16 +425,16 @@ async def llm_generate(body: GenerateRequest) -> dict:
 
 
 @app.post("/chat/stream")
-async def chat_stream(body: ChatRequest) -> EventSourceResponse:
+async def chat_stream(body: ChatRequest) -> StreamingResponse:
     context = TrustedInferenceContext(user_id=body.user_id, provider=body.provider, model=body.model)
     orchestrator = AgentOrchestrator(user_id=body.user_id, inference_context=context)
 
-    async def event_generator() -> Any:
+    async def event_generator() -> AsyncGenerator[bytes, None]:
         async with aclosing(orchestrator.stream_response(body.message)) as stream:
             async for chunk in stream:
-                yield {"event": chunk.type, "data": chunk.model_dump_json()}
+                yield f"event: {chunk.type}\ndata: {chunk.model_dump_json()}\n\n".encode()
 
-    return EventSourceResponse(event_generator())
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @app.post("/chat/send", response_model=ChatResponse)

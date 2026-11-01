@@ -93,8 +93,13 @@ export default function KnowledgePage() {
 
   const handleUploadFiles = (files: FileList | null) => {
     if (!files || files.length === 0) return
-    const accepted = Array.from(files).filter((f) => f.size <= 50 * 1024 * 1024)
+    const accepted = Array.from(files).filter((file) => file.size <= 50_000 && detectType(file.name) !== "PDF")
     setUploadFiles(accepted)
+    if (accepted.length !== files.length) {
+      setUploadError("Only UTF-8 text, Markdown, CSV, or JSON files up to 50 KB are supported. Convert PDF files to text first.")
+    } else {
+      setUploadError(null)
+    }
   }
 
   const docs = currentKB?.documents ?? []

@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from src.main import app
 
 client = TestClient(app)
+AUTH = {"x-internal-token": "flowmind-integration-only-internal-token"}
 
 
 class FakeOrchestrator:
@@ -24,6 +25,7 @@ def test_ingest_telegram_shape(monkeypatch):
     monkeypatch.setattr("src.main.AgentOrchestrator", FakeOrchestrator)
     resp = client.post(
         "/webhook/ingest",
+        headers=AUTH,
         json={
             "channel": "telegram",
             "payload": {"message": {"text": "hello", "from": {"id": 42}, "chat": {"id": -1}}},
@@ -42,6 +44,7 @@ def test_ingest_api_forwarded_shape(monkeypatch):
     monkeypatch.setattr("src.main.AgentOrchestrator", FakeOrchestrator)
     resp = client.post(
         "/webhook/ingest",
+        headers=AUTH,
         json={"channel": "whatsapp", "payload": {"text": "hi", "userId": "u1", "channelId": "phone"}},
     )
     assert resp.status_code == 200
@@ -54,6 +57,7 @@ def test_ingest_empty_text_returns_400(monkeypatch):
     monkeypatch.setattr("src.main.AgentOrchestrator", FakeOrchestrator)
     resp = client.post(
         "/webhook/ingest",
+        headers=AUTH,
         json={"channel": "generic", "payload": {"unrelated": "data"}},
     )
     assert resp.status_code == 400
@@ -64,6 +68,7 @@ def test_verify_handshake_success(monkeypatch):
     monkeypatch.setenv("WHATSAPP_VERIFY_TOKEN", "test-token")
     resp = client.get(
         "/webhook/verify",
+        headers=AUTH,
         params={"hub_mode": "subscribe", "hub_verify_token": "test-token", "hub_challenge": "challenge-123"},
     )
     assert resp.status_code == 200
@@ -74,6 +79,7 @@ def test_verify_handshake_wrong_token(monkeypatch):
     monkeypatch.setenv("WHATSAPP_VERIFY_TOKEN", "test-token")
     resp = client.get(
         "/webhook/verify",
+        headers=AUTH,
         params={"hub_mode": "subscribe", "hub_verify_token": "wrong", "hub_challenge": "challenge-123"},
     )
     assert resp.status_code == 403
@@ -83,6 +89,7 @@ def test_verify_handshake_unset_env(monkeypatch):
     monkeypatch.delenv("WHATSAPP_VERIFY_TOKEN", raising=False)
     resp = client.get(
         "/webhook/verify",
+        headers=AUTH,
         params={"hub_mode": "subscribe", "hub_verify_token": "anything", "hub_challenge": "challenge-123"},
     )
     assert resp.status_code == 403

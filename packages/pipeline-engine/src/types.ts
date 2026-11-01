@@ -211,7 +211,7 @@ export interface ExecutionContext {
    * same shared context. Used by `loop` and `parallelFork` runners to re-run
    * their downstream subgraph once per iteration/branch. Injected by the engine.
    */
-  executeSubgraph?: (nodeIds: string[], extraVars?: Record<string, unknown>) => Promise<Map<string, NodeOutput>>
+  executeSubgraph?: (nodeIds: string[], extraVars?: Readonly<Record<string, unknown>>) => Promise<Map<string, NodeOutput>>
 }
 
 export interface CredentialResolver {

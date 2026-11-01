@@ -3,6 +3,7 @@ import { TRPCError } from "@trpc/server";
 import { router, publicProcedure } from "../middleware/trpc";
 import { getChannelGateway } from "../services/channel-gateway";
 import { logger } from "../infrastructure";
+import { config } from "../lib/config";
 
 const CHANNEL_SECRET_ENV: Record<string, string | undefined> = {
   telegram: process.env.TELEGRAM_WEBHOOK_SECRET,
@@ -35,7 +36,10 @@ async function forwardToAgentRuntime(channel: string, payload: Record<string, un
   try {
     response = await fetch(`${agentUrl}/webhook/ingest`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(config.internalApiKey ? { "x-internal-token": config.internalApiKey } : {}),
+      },
       body: JSON.stringify({ channel, payload }),
       signal: AbortSignal.timeout(5_000),
     });

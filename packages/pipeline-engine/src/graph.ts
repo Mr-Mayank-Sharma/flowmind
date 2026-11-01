@@ -70,10 +70,13 @@ export function getDownstreamNodes(nodeId: string, graph: PipelineGraph): Pipeli
   const walk = (id: string) => {
     if (visited.has(id)) return
     visited.add(id)
-    const node = graph.nodes.find((n) => n.id === id)
-    if (node) result.push(node)
     const children = graph.edges.filter((e) => e.source === id).map((e) => e.target)
-    for (const c of children) walk(c)
+    for (const childId of children) {
+      if (visited.has(childId)) continue
+      const node = graph.nodes.find((candidate) => candidate.id === childId)
+      if (node) result.push(node)
+      walk(childId)
+    }
   }
   walk(nodeId)
   return result

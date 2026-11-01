@@ -6,6 +6,7 @@ import { MessageRole } from "@flowmind/shared"
 import { getSessionEmitter, cleanupSessionEmitter } from "../services/session-emitters"
 import { inferenceModelSchema } from "../lib/llm-factory"
 import { providerIdSchema } from "../services/provider-credentials"
+import { acquireChatGeneration, releaseChatGeneration, reserveChatSessionDeletion } from "../services/active-chat-generations"
 
 export const chatRouter = router({
   sendMessage: protectedProcedure
@@ -25,34 +26,42 @@ export const chatRouter = router({
         throw new TRPCError({ code: "NOT_FOUND", message: "Session not found" })
       }
 
-      const saveMessage = (role: MessageRole, content: string, options?: { error?: boolean }) =>
-        ctx.prisma.message.create({
-          data: { sessionId: input.sessionId, role, content, error: options?.error ?? false },
+      if (!acquireChatGeneration(input.sessionId)) {
+        throw new TRPCError({ code: "CONFLICT", message: "A response is already being generated for this session" })
+      }
+
+      try {
+        const saveMessage = (role: MessageRole, content: string, options?: { error?: boolean }) =>
+          ctx.prisma.message.create({
+            data: { sessionId: input.sessionId, role, content, error: options?.error ?? false },
+          })
+
+        const emitter = getSessionEmitter(input.sessionId)
+        emitter.clearBuffer()
+
+        const result = await chatService.sendMessageWithAgentLoop(
+          { ...input, userId: ctx.userId },
+          saveMessage,
+          {
+            onStep: (step) => emitter.emit("step", step),
+            onDone: (result) => emitter.emit("done", result),
+            onError: (error) => emitter.emit("error", error),
+          },
+        )
+
+        await ctx.prisma.session.update({
+          where: { id: input.sessionId },
+          data: { updatedAt: new Date() },
         })
 
-      const emitter = getSessionEmitter(input.sessionId)
-      emitter.clearBuffer()
-
-      const result = await chatService.sendMessageWithAgentLoop(
-        { ...input, userId: ctx.userId },
-        saveMessage,
-        {
-          onStep: (step) => emitter.emit("step", step),
-          onDone: (result) => emitter.emit("done", result),
-          onError: (error) => emitter.emit("error", error),
-        },
-      )
-
-      await ctx.prisma.session.update({
-        where: { id: input.sessionId },
-        data: { updatedAt: new Date() },
-      })
-
-      return {
-        message: result.message,
-        streamUrl: `/api/chat/stream/${input.sessionId}`,
-        iterations: result.iterations,
-        toolCallCount: result.steps.filter((s) => s.type === "tool_call").length,
+        return {
+          message: result.message,
+          streamUrl: `/api/chat/stream/${input.sessionId}`,
+          iterations: result.iterations,
+          toolCallCount: result.steps.filter((s) => s.type === "tool_call").length,
+        }
+      } finally {
+        releaseChatGeneration(input.sessionId)
       }
     }),
 
@@ -100,11 +109,21 @@ export const chatRouter = router({
   deleteSession: protectedProcedure
     .input(z.object({ id: z.string() }))
     .mutation(async ({ input, ctx }) => {
-      await ctx.prisma.session.deleteMany({
-        where: { id: input.id, userId: ctx.userId ?? undefined },
-      })
-      cleanupSessionEmitter(input.id)
-      return { success: true }
+      if (!reserveChatSessionDeletion(input.id)) {
+        throw new TRPCError({ code: "CONFLICT", message: "Cannot delete a session while a response is being generated" })
+      }
+      try {
+        const deleted = await ctx.prisma.session.deleteMany({
+          where: { id: input.id, userId: ctx.userId ?? undefined },
+        })
+        if (deleted.count !== 1) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Session not found" })
+        }
+        cleanupSessionEmitter(input.id)
+        return { success: true }
+      } finally {
+        releaseChatGeneration(input.id)
+      }
     }),
 
   searchSessions: protectedProcedure

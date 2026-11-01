@@ -226,6 +226,17 @@ export class PipelineEngine {
     const node = graph.nodes.find((n) => n.id === nodeId)
     if (!node) return {}
 
+    if (!this.shouldExecuteNode(node, context)) {
+      outputs.set(nodeId, {
+        nodeId,
+        nodeType: node.type,
+        output: { skipped: true, reason: "branch not selected" },
+        durationMs: 0,
+        timestamp: Date.now(),
+      })
+      return {}
+    }
+
     if (node.disabled) {
       outputs.set(nodeId, {
         nodeId,
@@ -273,6 +284,31 @@ export class PipelineEngine {
     return {}
   }
 
+  private shouldExecuteNode(node: PipelineNode, context: ExecutionContext): boolean {
+    const incoming = context.graph.edges.filter((edge) => edge.target === node.id)
+    for (const edge of incoming) {
+      const predecessor = context.graph.nodes.find((candidate) => candidate.id === edge.source)
+      const predecessorOutput = context.outputs.get(edge.source)
+      if (!predecessor || !predecessorOutput) continue
+      const value = predecessorOutput.output
+      if (value && typeof value === "object" && (value as { skipped?: boolean }).skipped) return false
+      if (!edge.sourceHandle) continue
+
+      const handle = edge.sourceHandle.toLowerCase()
+      const json = value && typeof value === "object" ? (value as { json?: Record<string, unknown> }).json : undefined
+      if (predecessor.type === "condition") {
+        const result = json?.result ?? (value as { result?: unknown }).result
+        const expected = handle === "true" || handle === "yes" || handle === "success"
+        if (Boolean(result) !== expected) return false
+      }
+      if (predecessor.type === "switch") {
+        const selected = json?.value ?? (value as { value?: unknown }).value
+        if (String(selected) !== edge.sourceHandle) return false
+      }
+    }
+    return true
+  }
+
   /**
    * Executes a subset of the graph (used by loop / parallelFork runners to
    * re-run their downstream subgraph once per iteration or branch). Shares the
@@ -281,7 +317,7 @@ export class PipelineEngine {
    */
   private async runSubgraph(
     nodeIds: string[],
-    extraVars: Record<string, unknown> | undefined,
+    extraVars: Readonly<Record<string, unknown>> | undefined,
     context: ExecutionContext,
     runId: string,
     startTime: number,
@@ -293,14 +329,18 @@ export class PipelineEngine {
     }
     const subPlan = buildExecutionPlan(subGraph)
 
-    if (extraVars) {
-      for (const [key, value] of Object.entries(extraVars)) {
-        context.variables[key] = value
-      }
+    const childContext: ExecutionContext = {
+      ...context,
+      outputs: new Map(context.outputs),
+      variables: { ...context.variables, ...(extraVars ?? {}) },
+      nodeStaticData: new Map(context.nodeStaticData),
+      binaryData: new Map(context.binaryData),
     }
+    childContext.executeSubgraph = (childNodeIds, childExtraVars) =>
+      this.runSubgraph(childNodeIds, childExtraVars, childContext, runId, startTime)
 
     for (const subNodeId of subPlan.executionOrder) {
-      const result = await this.processNode(subNodeId, context, runId)
+      const result = await this.processNode(subNodeId, childContext, runId)
       if (result.pauseStatus === "cancelled") throw new Error("Execution cancelled")
       if (result.pauseStatus === "awaiting_approval") throw new Error(result.pauseError ?? "Execution paused")
       if (result.runError) throw new Error(result.runError)
@@ -308,7 +348,7 @@ export class PipelineEngine {
 
     const resultMap = new Map<string, NodeOutput>()
     for (const id of nodeIds) {
-      const nodeOutput = context.outputs.get(id)
+      const nodeOutput = childContext.outputs.get(id)
       if (nodeOutput) resultMap.set(id, nodeOutput)
     }
     return resultMap
